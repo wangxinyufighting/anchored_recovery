@@ -1,0 +1,485 @@
+import argparse
+from datetime import datetime
+import gc
+import json
+import math
+import os
+from typing import Any
+
+from accelerate import Accelerator
+from accelerate.utils import set_seed
+import torch
+from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
+from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
+
+from data import DynamicPaddingCollator, LengthGroupedDistributedSampler, PreTokenizedChatDataset
+from diagnostics import compute_parameter_drift, evaluate_domain_probe, evaluate_general_probe
+from losses import compute_exact_anchored_loss
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Lossless PyTorch+Accelerate Anchored Learning for Post-Hoc LLM Capability Recovery"
+    )
+    # Core paths
+    parser.add_argument("--student_model_path", type=str, required=True, help="Base model path (p_base)")
+    parser.add_argument("--teacher_model_path", type=str, required=True, help="Frozen SFT/expert model path (p_sft)")
+    parser.add_argument("--data_path", type=str, required=True, help="Target-domain dataset (.json or .jsonl)")
+    parser.add_argument("--general_probe_path", type=str, default=None, help="Optional general benchmark (.jsonl/.json) for OOD KL/NLL drift probe")
+    parser.add_argument("--output_dir", type=str, default="./outputs", help="Base output directory")
+    parser.add_argument("--exp_name", type=str, default="anchored_recovery", help="Experiment run prefix")
+
+    # Continuation & ablation mode
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="anchored",
+        choices=["anchored", "static", "oneshot"],
+        help=(
+            "anchored: multi-stage continuation refreshing ref=student each stage; "
+            "static: fixed ref=base at target eta with per-stage optimizer/LR restarts; "
+            "oneshot: single-stage fixed ref=base at target eta for T*K total epochs"
+        ),
+    )
+    parser.add_argument("--num_stages", type=int, default=5, help="Number of continuation stages T")
+    parser.add_argument("--epochs_per_stage", type=int, default=2, help="Inner epochs K per stage")
+    parser.add_argument("--alpha", type=float, default=0.5, help="Per-stage SFT interpolation weight alpha in (0, 1]")
+    parser.add_argument(
+        "--match_endpoint_eta",
+        type=float,
+        default=0.0,
+        help="Optional target endpoint eta in (0, 1). If > 0 in anchored mode, sets alpha = 1 - (1 - eta)^(1/T).",
+    )
+    parser.add_argument("--interp_space", type=str, default="logit", choices=["logit", "prob"])
+    parser.add_argument("--beta", type=float, default=0.0, help="0.0=Forward KL, 1.0=Reverse KL, (0,1)=Generalized JSD")
+    parser.add_argument("--temperature", type=float, default=1.0, help="Distillation softmax temperature")
+    # Token-level adaptive anchoring alpha_t(h)
+    parser.add_argument(
+        "--token_alpha_mode",
+        type=str,
+        default="fixed",
+        choices=["fixed", "jsd_gate", "entropy_gain"],
+        help="fixed: global scalar alpha; jsd_gate: adapt alpha by JSD(p_ref, p_sft); entropy_gain: adapt by max(0, H_ref - H_sft)",
+    )
+    parser.add_argument("--token_alpha_min", type=float, default=0.05, help="Lower bound alpha_min for non-critical tokens")
+    parser.add_argument("--token_alpha_max", type=float, default=0.90, help="Upper bound alpha_max for domain-critical tokens")
+    parser.add_argument("--token_alpha_tau", type=float, default=0.15, help="Temperature/scale tau in 1 - exp(-score / tau)")
+
+    # Optimization & memory (tuned for 2x48GB GPUs in bf16)
+    parser.add_argument("--learning_rate", type=float, default=1e-5)
+    parser.add_argument(
+        "--attn_lr_ratio",
+        type=float,
+        default=1.0,
+        help="LR multiplier for attention projections (q/k/v/o_proj); e.g. 0.2 protects general attention while letting MLP adapt",
+    )
+    parser.add_argument("--weight_decay", type=float, default=0.0)
+    parser.add_argument("--warmup_ratio", type=float, default=0.1)
+    parser.add_argument("--max_grad_norm", type=float, default=1.0)
+    parser.add_argument("--per_device_train_batch_size", type=int, default=2)
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
+    parser.add_argument("--max_length", type=int, default=4096)
+    parser.add_argument("--logit_chunk_size", type=int, default=256, help="Token chunk size for exact full-vocab lm_head KL")
+    parser.add_argument("--use_8bit_adam", action="store_true", help="Use bitsandbytes 8-bit AdamW (for plain DDP without DeepSpeed)")
+    parser.add_argument("--torch_dtype", type=str, default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    parser.add_argument("--attn_implementation", type=str, default="sdpa", choices=["sdpa", "flash_attention_2", "eager"])
+    parser.add_argument("--seed", type=int, default=42)
+
+    # Probe & saving options
+    parser.add_argument("--domain_probe_samples", type=int, default=500, help="Samples from target domain for stagewise Table-4 diagnostics")
+    parser.add_argument("--general_probe_samples", type=int, default=200, help="Samples from general_probe_path for OOD drift diagnostics")
+    parser.add_argument("--probe_batch_size", type=int, default=4)
+    parser.add_argument("--log_steps", type=int, default=20)
+    parser.add_argument("--save_every_stage", action="store_true", help="Save model checkpoint after every stage (in addition to final_model)")
+    return parser.parse_args()
+
+
+def build_optimizer(
+    model: torch.nn.Module,
+    lr: float,
+    weight_decay: float,
+    attn_lr_ratio: float = 1.0,
+    use_8bit_adam: bool = False,
+    use_ds_cpu_adam: bool = False,
+) -> torch.optim.Optimizer:
+    attn_decay, attn_no_decay, other_decay, other_no_decay = [], [], [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        lname = name.lower()
+        is_attn = any(k in lname for k in ("self_attn", "q_proj", "k_proj", "v_proj", "o_proj"))
+        is_no_decay = param.ndim < 2 or "bias" in lname or "norm" in lname
+        if is_attn and attn_lr_ratio != 1.0:
+            (attn_no_decay if is_no_decay else attn_decay).append(param)
+        else:
+            (other_no_decay if is_no_decay else other_decay).append(param)
+
+    groups: list[dict[str, Any]] = []
+    if other_decay:
+        groups.append({"params": other_decay, "lr": lr, "weight_decay": weight_decay})
+    if other_no_decay:
+        groups.append({"params": other_no_decay, "lr": lr, "weight_decay": 0.0})
+    if attn_decay:
+        groups.append({"params": attn_decay, "lr": lr * attn_lr_ratio, "weight_decay": weight_decay})
+    if attn_no_decay:
+        groups.append({"params": attn_no_decay, "lr": lr * attn_lr_ratio, "weight_decay": 0.0})
+
+    if use_ds_cpu_adam:
+        from deepspeed.ops.adam import DeepSpeedCPUAdam
+
+        return DeepSpeedCPUAdam(groups, lr=lr, betas=(0.9, 0.999), eps=1e-8)
+    if use_8bit_adam:
+        import bitsandbytes as bnb
+
+        return bnb.optim.AdamW8bit(groups, lr=lr, betas=(0.9, 0.999), eps=1e-8)
+    return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.999), eps=1e-8)
+
+
+def load_causal_lm(path: str, dtype: torch.dtype, attn_impl: str) -> torch.nn.Module:
+    try:
+        return AutoModelForCausalLM.from_pretrained(path, torch_dtype=dtype, attn_implementation=attn_impl)
+    except Exception:
+        return AutoModelForCausalLM.from_pretrained(path, torch_dtype=dtype)
+
+
+def resolve_schedule(args: argparse.Namespace) -> tuple[int, int, float, float]:
+    """Returns (effective_stages, effective_epochs_per_stage, stage_alpha, ideal_eta)."""
+    if args.match_endpoint_eta > 0.0:
+        ideal_eta = float(args.match_endpoint_eta)
+        anchored_alpha = 1.0 - (1.0 - ideal_eta) ** (1.0 / max(args.num_stages, 1))
+    else:
+        anchored_alpha = float(args.alpha)
+        ideal_eta = 1.0 - (1.0 - anchored_alpha) ** args.num_stages
+
+    if args.mode == "anchored":
+        return args.num_stages, args.epochs_per_stage, anchored_alpha, ideal_eta
+    elif args.mode == "static":
+        return args.num_stages, args.epochs_per_stage, ideal_eta, ideal_eta
+    elif args.mode == "oneshot":
+        return 1, args.num_stages * args.epochs_per_stage, ideal_eta, ideal_eta
+    else:
+        raise ValueError(f"Unsupported mode: {args.mode}")
+
+
+def main() -> None:
+    args = parse_args()
+    set_seed(args.seed)
+
+    dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
+    model_dtype = dtype_map[args.torch_dtype]
+    mp_map = {"bfloat16": "bf16", "float16": "fp16", "float32": "no"}
+
+    accelerator = Accelerator(
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        mixed_precision=mp_map[args.torch_dtype],
+    )
+    if accelerator.state.deepspeed_plugin is not None:
+        ds_cfg = accelerator.state.deepspeed_plugin.deepspeed_config
+        ds_cfg["train_micro_batch_size_per_gpu"] = args.per_device_train_batch_size
+        ds_cfg["gradient_accumulation_steps"] = args.gradient_accumulation_steps
+        ds_cfg["train_batch_size"] = (
+            args.per_device_train_batch_size * args.gradient_accumulation_steps * accelerator.num_processes
+        )
+    device = accelerator.device
+
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+    eff_stages, eff_epochs, stage_alpha, ideal_eta = resolve_schedule(args)
+
+    run_ts = os.environ.get("RUN_TS", datetime.now().strftime("%Y%m%d_%H%M"))
+    extra_tag = ""
+    if args.token_alpha_mode != "fixed":
+        extra_tag += f"+{args.token_alpha_mode}_t{args.token_alpha_tau:g}"
+    if args.attn_lr_ratio != 1.0:
+        extra_tag += f"+attnlr{args.attn_lr_ratio:g}"
+    run_name = f"{args.exp_name}+{args.mode}+T{eff_stages}xK{eff_epochs}+a{stage_alpha:.3f}+eta{ideal_eta:.4f}{extra_tag}+{run_ts}"
+    run_dir = os.path.join(args.output_dir, run_name)
+    metrics_file = os.path.join(run_dir, "stage_metrics.jsonl")
+
+    if accelerator.is_main_process:
+        os.makedirs(run_dir, exist_ok=True)
+        with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    **vars(args),
+                    "effective_stages": eff_stages,
+                    "effective_epochs_per_stage": eff_epochs,
+                    "stage_alpha": stage_alpha,
+                    "ideal_eta": ideal_eta,
+                    "world_size": accelerator.num_processes,
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+        accelerator.print(
+            f"[Start] mode={args.mode} | stages={eff_stages} x epochs={eff_epochs} | "
+            f"stage_alpha={stage_alpha:.4f} | ideal_eta={ideal_eta:.4f} | "
+            f"global_bs={args.per_device_train_batch_size * args.gradient_accumulation_steps * accelerator.num_processes}"
+        )
+    accelerator.wait_for_everyone()
+
+    # 1. Tokenizer & pre-tokenized datasets
+    tokenizer = AutoTokenizer.from_pretrained(args.teacher_model_path)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    collator = DynamicPaddingCollator(pad_token_id=tokenizer.pad_token_id, pad_to_multiple_of=8)
+
+    accelerator.print(f"[Data] Pre-tokenizing target dataset: {args.data_path}")
+    train_dataset = PreTokenizedChatDataset(args.data_path, tokenizer=tokenizer, max_length=args.max_length)
+    domain_probe_ds = PreTokenizedChatDataset(
+        args.data_path, tokenizer=tokenizer, max_length=args.max_length, max_samples=args.domain_probe_samples
+    )
+    domain_probe_loader = DataLoader(
+        domain_probe_ds, batch_size=args.probe_batch_size, shuffle=False, collate_fn=collator
+    )
+
+    general_probe_loader = None
+    if args.general_probe_path is not None:
+        accelerator.print(f"[Data] Pre-tokenizing general probe dataset: {args.general_probe_path}")
+        general_probe_ds = PreTokenizedChatDataset(
+            args.general_probe_path,
+            tokenizer=tokenizer,
+            max_length=args.max_length,
+            max_samples=args.general_probe_samples,
+        )
+        general_probe_loader = DataLoader(
+            general_probe_ds, batch_size=args.probe_batch_size, shuffle=False, collate_fn=collator
+        )
+
+    # 2. Load frozen SFT endpoint & frozen reference model (stay bf16 eval on GPU across all stages)
+    accelerator.print("[Models] Loading frozen SFT endpoint and initial base reference...")
+    sft_model = load_causal_lm(args.teacher_model_path, dtype=model_dtype, attn_impl=args.attn_implementation)
+    sft_model.requires_grad_(False)
+    sft_model.eval()
+    sft_model.to(device)
+
+    ref_model = load_causal_lm(args.student_model_path, dtype=model_dtype, attn_impl=args.attn_implementation)
+    ref_model.requires_grad_(False)
+    ref_model.eval()
+    ref_model.to(device)
+
+    # Keep a lightweight CPU bf16 copy of base weights (~6GB RAM for 3B) for exact base-relative probes
+    base_cpu_state = {k: v.detach().cpu().clone() for k, v in ref_model.state_dict().items()}
+    current_student_cpu_state = base_cpu_state
+
+    # 3. Pre-training baseline probe (Base & SFT endpoints on domain + general)
+    if accelerator.is_main_process:
+        baseline_record: dict[str, Any] = {"stage": -1, "label": "endpoints_baseline"}
+        base_dom = evaluate_domain_probe(
+            student_model=ref_model,
+            ref_model=ref_model,
+            sft_model=sft_model,
+            probe_loader=domain_probe_loader,
+            device=device,
+            alpha=stage_alpha,
+            temperature=args.temperature,
+            interp_space=args.interp_space,
+            logit_chunk_size=args.logit_chunk_size,
+        )
+        baseline_record["base_D0_kl_to_sft"] = base_dom["domain_D_kl_p_to_sft"]
+        baseline_record["base_domain_nll"] = base_dom["domain_nll"]
+        if general_probe_loader is not None:
+            sft_gen = evaluate_general_probe(
+                student_model=sft_model,
+                base_model=ref_model,
+                probe_loader=general_probe_loader,
+                device=device,
+                temperature=args.temperature,
+                logit_chunk_size=args.logit_chunk_size,
+            )
+            baseline_record.update({f"sft_{k}": v for k, v in sft_gen.items()})
+        with open(metrics_file, "a", encoding="utf-8") as mf:
+            mf.write(json.dumps(baseline_record) + "\n")
+        accelerator.print(f"[Baseline Probe] {json.dumps(baseline_record)}")
+    accelerator.wait_for_everyone()
+
+    # 4. Outer continuation stage loop
+    for stage_t in range(eff_stages):
+        accelerator.print(f"\n{'=' * 72}\nStage {stage_t + 1}/{eff_stages} | mode={args.mode} | alpha={stage_alpha:.4f}\n{'=' * 72}")
+
+        # Build fresh student model initialized from previous stage weights
+        student_model = load_causal_lm(args.student_model_path, dtype=model_dtype, attn_impl=args.attn_implementation)
+        if stage_t > 0:
+            student_model.load_state_dict(current_student_cpu_state, strict=True)
+        student_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        student_model.enable_input_require_grads()
+        student_model.train()
+
+        sampler = LengthGroupedDistributedSampler(
+            lengths=train_dataset.lengths,
+            batch_size=args.per_device_train_batch_size,
+            num_replicas=accelerator.num_processes,
+            rank=accelerator.process_index,
+            seed=args.seed + stage_t * 1000,
+        )
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=args.per_device_train_batch_size,
+            sampler=sampler,
+            collate_fn=collator,
+            num_workers=2,
+            pin_memory=True,
+        )
+
+        use_ds_cpu_adam = (
+            accelerator.state.deepspeed_plugin is not None
+            and accelerator.state.deepspeed_plugin.deepspeed_config.get("zero_optimization", {})
+            .get("offload_optimizer", {})
+            .get("device")
+            == "cpu"
+        )
+        optimizer = build_optimizer(
+            student_model,
+            lr=args.learning_rate,
+            weight_decay=args.weight_decay,
+            attn_lr_ratio=args.attn_lr_ratio,
+            use_8bit_adam=args.use_8bit_adam,
+            use_ds_cpu_adam=use_ds_cpu_adam,
+        )
+        # Prepare student + optimizer first, then attach lr_scheduler to the underlying optimizer
+        # and step it explicitly on sync_gradients (works for both plain DDP and DeepSpeed without double-stepping).
+        student_model, optimizer = accelerator.prepare(student_model, optimizer)
+        steps_per_epoch = math.ceil(len(train_loader) / args.gradient_accumulation_steps)
+        total_opt_steps = max(steps_per_epoch * eff_epochs, 1)
+        warmup_steps = int(total_opt_steps * args.warmup_ratio)
+        base_optimizer = getattr(optimizer, "optimizer", optimizer)
+        lr_scheduler = get_cosine_schedule_with_warmup(
+            base_optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_opt_steps
+        )
+
+        global_step = 0
+        running_loss = 0.0
+        running_steps = 0
+
+        for epoch in range(eff_epochs):
+            sampler.set_epoch(epoch)
+            pbar = tqdm(
+                train_loader,
+                desc=f"Stage {stage_t} Epoch {epoch + 1}/{eff_epochs}",
+                disable=not accelerator.is_main_process,
+            )
+            for batch in pbar:
+                input_ids = batch["input_ids"].to(device, non_blocking=True)
+                attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+                labels = batch["labels"].to(device, non_blocking=True)
+
+                with accelerator.accumulate(student_model):
+                    loss, _ = compute_exact_anchored_loss(
+                        student_model=student_model,
+                        ref_model=ref_model,
+                        sft_model=sft_model,
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        labels=labels,
+                        alpha=stage_alpha,
+                        beta=args.beta,
+                        temperature=args.temperature,
+                        interp_space=args.interp_space,
+                        logit_chunk_size=args.logit_chunk_size,
+                        token_alpha_mode=args.token_alpha_mode,
+                        token_alpha_min=args.token_alpha_min,
+                        token_alpha_max=args.token_alpha_max,
+                        token_alpha_tau=args.token_alpha_tau,
+                    )
+                    accelerator.backward(loss)
+                    if accelerator.sync_gradients:
+                        accelerator.clip_grad_norm_(student_model.parameters(), args.max_grad_norm)
+                    optimizer.step()
+                    if accelerator.sync_gradients:
+                        lr_scheduler.step()
+                    optimizer.zero_grad()
+
+                running_loss += float(loss.detach().item())
+                running_steps += 1
+                if accelerator.sync_gradients:
+                    global_step += 1
+                    if accelerator.is_main_process and global_step % args.log_steps == 0:
+                        avg_l = running_loss / max(running_steps, 1)
+                        cur_lr = lr_scheduler.get_last_lr()[0]
+                        pbar.set_postfix(loss=f"{avg_l:.4f}", lr=f"{cur_lr:.2e}")
+                        running_loss = 0.0
+                        running_steps = 0
+
+        accelerator.wait_for_everyone()
+
+        # 5. Stage-boundary mechanism probes (zero extra GPU VRAM!)
+        unwrapped_student = accelerator.unwrap_model(student_model)
+        if accelerator.is_main_process:
+            stage_metrics: dict[str, Any] = {
+                "stage": stage_t,
+                "mode": args.mode,
+                "stage_alpha": stage_alpha,
+                "cum_eta": 1.0 - (1.0 - stage_alpha) ** (stage_t + 1) if args.mode == "anchored" else stage_alpha,
+            }
+            # (a) Domain probe while ref_model is still p_t
+            dom_m = evaluate_domain_probe(
+                student_model=unwrapped_student,
+                ref_model=ref_model,
+                sft_model=sft_model,
+                probe_loader=domain_probe_loader,
+                device=device,
+                alpha=stage_alpha,
+                temperature=args.temperature,
+                interp_space=args.interp_space,
+                logit_chunk_size=args.logit_chunk_size,
+                token_alpha_mode=args.token_alpha_mode,
+                token_alpha_min=args.token_alpha_min,
+                token_alpha_max=args.token_alpha_max,
+                token_alpha_tau=args.token_alpha_tau,
+            )
+            stage_metrics.update(dom_m)
+
+            # (b) Temporarily load base weights into ref_model for exact parameter & general-domain drift
+            ref_model.load_state_dict(base_cpu_state, strict=True)
+            stage_metrics.update(compute_parameter_drift(unwrapped_student, ref_model))
+            if general_probe_loader is not None:
+                gen_m = evaluate_general_probe(
+                    student_model=unwrapped_student,
+                    base_model=ref_model,
+                    probe_loader=general_probe_loader,
+                    device=device,
+                    temperature=args.temperature,
+                    logit_chunk_size=args.logit_chunk_size,
+                )
+                stage_metrics.update(gen_m)
+
+            with open(metrics_file, "a", encoding="utf-8") as mf:
+                mf.write(json.dumps(stage_metrics) + "\n")
+            accelerator.print(f"[Stage {stage_t} Diagnostics] {json.dumps(stage_metrics)}")
+
+            if args.save_every_stage:
+                stage_ckpt_dir = os.path.join(run_dir, f"stage_{stage_t}")
+                unwrapped_student.save_pretrained(stage_ckpt_dir)
+                tokenizer.save_pretrained(stage_ckpt_dir)
+
+        accelerator.wait_for_everyone()
+
+        # 6. Snapshot updated student weights on CPU and refresh ref_model for next stage
+        current_student_cpu_state = {
+            k: v.detach().cpu().to(model_dtype).clone() for k, v in unwrapped_student.state_dict().items()
+        }
+        if args.mode == "anchored":
+            ref_model.load_state_dict(current_student_cpu_state, strict=True)
+        elif args.mode == "static":
+            ref_model.load_state_dict(base_cpu_state, strict=True)
+
+        # Save final model after last stage
+        if stage_t == eff_stages - 1 and accelerator.is_main_process:
+            final_dir = os.path.join(run_dir, "final_model")
+            unwrapped_student.save_pretrained(final_dir)
+            tokenizer.save_pretrained(final_dir)
+            accelerator.print(f"[Done] Saved final model to {final_dir}")
+
+        # Cleanly release stage student + optimizer states before next stage
+        del student_model, unwrapped_student, optimizer, lr_scheduler
+        accelerator.free_memory()
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    main()

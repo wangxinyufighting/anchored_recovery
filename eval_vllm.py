@@ -1,0 +1,499 @@
+import argparse
+import datetime
+import gc
+import json
+import os
+import re
+from typing import Any
+
+import torch
+from vllm import LLM, SamplingParams
+
+os.environ["TOKENIZERS_PARALLELISM"] = "true"
+
+# ==============================================================================
+# Prompt Templates
+# ==============================================================================
+
+MMLU_PRO_PROMPT = """
+Reason step by step about the correct answer based on the question and options provided.
+After your reasoning, you will select the most correct answer (e.g., A, B, C, D, E, F, G, H, I, J) and write it in \\boxed{}.
+For example: \\boxed{A}
+Let's think step by step!
+"""
+
+MED_QA_PROMPT = """
+Reason step by step about the correct answer based on the question and options provided.
+After your reasoning, you will select the most correct answer (e.g., A, B, C, D) and write it in \\boxed{}. For example: \\boxed{A}
+
+The complete format for answering the question is as follows:
+<\\analysis> ... <\\analysis>
+<\\answer> \\boxed{}
+
+Please answer strictly in accordance with the above format.
+"""
+
+IGSM_PROMPT = """
+Let's think step by step and output the final answer in \\boxed{}.
+"""
+
+GSMATH_PROMPT = """
+Let's think step by step and output the final answer in <answer> </answer>.
+"""
+
+TCM_PROMPT = """
+你一步一步思考并将思考过程写在【解析】和<eoe>之间。你将从A，B，C，D，E中选出一个最正确的答案，并写在\\boxed{}中。
+例如：\\boxed{A}
+
+完整的题目回答的格式如下：
+【解析】 ... <eoe>
+\\boxed{}
+请你严格按照上述格式作答。
+"""
+
+FINANCE_MCQ_PROMPT = """
+Please think step by step and write your thinking process between 【Analysis】 and <eoe>.
+You will select the most correct answer from A, B, C, D, and E and write it in \\boxed{}.
+For example: \\boxed{A}
+The complete format for answering the question is as follows:【Analysis】 ... <eoe> \\boxed{}
+"""
+
+
+# ==============================================================================
+# Robust Answer Extraction & Grading
+# ==============================================================================
+
+def extract_last_boxed(text: str) -> str | None:
+    """
+    Extracts the content of the LAST \\boxed{...} (or boxed{...}) with balanced braces.
+    Avoids greedy regex bugs when multiple \\boxed{} or nested braces appear in CoT.
+    """
+    if not text:
+        return None
+    matches = list(re.finditer(r"(?:\\?boxed|Boxed)\s*\{", text))
+    if not matches:
+        return None
+    start = matches[-1].end()
+    depth = 1
+    i = start
+    while i < len(text) and depth > 0:
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return None
+    return text[start : i - 1].strip()
+
+
+def validate_equation(equation_str: str, available_numbers: list[int]) -> bool:
+    """Validate that equation uses each available number exactly once."""
+    try:
+        numbers_in_eq = [int(n) for n in re.findall(r"\d+", equation_str)]
+        return sorted(numbers_in_eq) == sorted(int(x) for x in available_numbers)
+    except Exception:
+        return False
+
+
+def evaluate_equation(equation_str: str) -> float | None:
+    """Safely evaluate arithmetic expression."""
+    try:
+        allowed_pattern = r"^[\d+\-*/().\s]+$"
+        if not re.match(allowed_pattern, equation_str):
+            return None
+        return float(eval(equation_str, {"__builtins__": None}, {}))
+    except Exception:
+        return None
+
+
+def extract_countdown_solution(solution_str: str) -> str | None:
+    ans = extract_last_boxed(solution_str)
+    if ans is None:
+        return None
+    ans = ans.replace(r"\times", "*").replace(r"\cdot", "*").replace(r"\div", "/")
+    ans = ans.replace("×", "*").replace("÷", "/").replace("$", "").strip()
+    # Strip trailing "= 42" if model wrote the full equation inside \boxed{}
+    if "=" in ans:
+        ans = ans.split("=")[0].strip()
+    return ans if ans else None
+
+
+def is_right_countdown(prediction: str, gt_answer: float | int, nums: list[int]) -> tuple[bool, str | None, Any]:
+    pred = extract_countdown_solution(prediction)
+    if pred and validate_equation(pred, nums):
+        pred_val = evaluate_equation(pred)
+        if pred_val is not None:
+            return abs(float(gt_answer) - pred_val) < 1e-6, pred, gt_answer
+    return False, pred, gt_answer
+
+
+def extract_gsm8k_solution(solution_str: str) -> str:
+    if not solution_str:
+        return ""
+    s = solution_str.strip()
+    # 1. Prefer the LAST \boxed{...}
+    boxed = extract_last_boxed(s)
+    if boxed is not None:
+        m = re.search(r"-?\d+(?:[.,]\d+)*", boxed)
+        if m:
+            return m.group(0).replace(",", "").rstrip(".")
+    # 2. Check #### <number>
+    m = re.findall(r"####\s*(-?\d+(?:[.,]\d+)*)", s)
+    if m:
+        return m[-1].replace(",", "").rstrip(".")
+    # 3. Fallback: last number in response
+    nums = re.findall(r"-?\d+(?:[.,]\d+)*", s)
+    for n in reversed(nums):
+        cleaned = n.replace(",", "").rstrip(".")
+        if cleaned and cleaned not in ("-", "."):
+            return cleaned
+    return ""
+
+
+def is_right_gsm8k(prediction: str, ground_truth: str) -> tuple[bool, str, str]:
+    gt = extract_gsm8k_solution(ground_truth)
+    pred = extract_gsm8k_solution(prediction)
+    if pred and gt:
+        try:
+            return abs(float(gt) - float(pred)) < 1e-6, pred, gt
+        except Exception:
+            return False, pred, gt
+    return False, pred, gt
+
+
+def extract_mcq_solution(solution_str: str) -> str:
+    if not solution_str:
+        return ""
+    boxed = extract_last_boxed(solution_str)
+    if boxed is not None:
+        m = re.search(r"[A-Za-z]", boxed)
+        if m:
+            return m.group(0).upper()
+
+    patterns = [
+        r"Final Answer\*\*:\s*([A-Za-z])",
+        r"answer is[:\s]+([A-Za-z])\b",
+        r"Answer[:\s]+([A-Za-z])\b",
+        r"which is option\s+([A-Za-z])\b",
+        r"boxed:\s*([A-Za-z])\b",
+        r"is\s+\*\*([A-Za-z])\*\*",
+        r"####\s*([A-Za-z])\b",
+        r"^([A-Za-z])\.",
+    ]
+    for pat in patterns:
+        matches = re.findall(pat, solution_str, flags=re.IGNORECASE)
+        if matches:
+            return matches[-1].upper()
+    return ""
+
+
+def is_right_mcq(prediction: str, gt: str) -> tuple[bool, str, str]:
+    pred = extract_mcq_solution(prediction)
+    gt_clean = extract_mcq_solution(gt) if len(gt.strip()) > 2 else gt.strip().rstrip(".").upper()
+    if pred and gt_clean:
+        return pred.lower() == gt_clean.lower(), pred, gt_clean
+    return False, pred, gt_clean
+
+
+def extract_medcalc_solution(solution_str: str, upper_bound: str) -> str:
+    ub = str(upper_bound or "")
+    m = re.search(r'(?<=<answer>\{"answer": ").*?(?="\}?</answer>)', solution_str)
+    if m is None:
+        return ""
+    ans = m.group(0).strip()
+    if "weeks" in ub and "days" in ub:
+        return ans
+    return ans.split(" ")[0] if " " in ans else ans
+
+
+def is_right_medcalc(
+    prediction: str, gt_answer: str, upper: Any = None, lower: Any = None
+) -> tuple[bool, str, str]:
+    ub = str(upper or "")
+    lb = str(lower or "")
+    pred = extract_medcalc_solution(prediction, ub)
+    if not pred:
+        return False, pred, str(gt_answer)
+
+    gt_s = str(gt_answer).strip()
+    if "weeks" in ub:
+        gt_norm = gt_s.replace("'", "").replace(" ", "")
+        pred_norm = pred.replace("'", "").replace(" ", "")
+        return gt_norm == pred_norm, pred, gt_s
+
+    if gt_s == pred:
+        return True, pred, gt_s
+    if ub == lb:
+        return gt_s == pred, pred, gt_s
+    try:
+        return float(lb) <= float(pred) <= float(ub), pred, gt_s
+    except Exception:
+        return False, pred, gt_s
+
+
+def extract_gsmath_solution(solution_str: str) -> str:
+    m = re.findall(r"<answer>(.*?)</answer>", solution_str, flags=re.DOTALL)
+    if m:
+        return m[-1].strip()
+    m2 = re.search(r"<answer>(.*)", solution_str, flags=re.DOTALL)
+    if m2:
+        return m2.group(1).replace("</answer>", "").strip()
+    return ""
+
+
+def is_right_gsmath(prediction: str, ground_truth: str) -> tuple[bool, str, str]:
+    gt = extract_gsmath_solution(ground_truth).replace(",", "").strip().rstrip(".")
+    pred = extract_gsmath_solution(prediction).replace(",", "").strip().rstrip(".")
+    if pred and gt:
+        try:
+            return abs(float(gt) - float(pred)) < 1e-6, pred, gt
+        except Exception:
+            return False, pred, gt
+    return False, pred, gt
+
+
+# ==============================================================================
+# Task Routing & Dataset Loading
+# ==============================================================================
+
+def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
+    if explicit_task:
+        return explicit_task.lower()
+    low = test_file.lower()
+    for key in (
+        "countdown",
+        "medcalc",
+        "mmlu_pro",
+        "med_qa",
+        "finance_benchmark_mcq",
+        "gsmath",
+        "gsm8k",
+        "igsm",
+        "tcm",
+    ):
+        if key in low:
+            return key
+    raise ValueError(
+        f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
+        "(one of: igsm, gsm8k, countdown, medcalc, mmlu_pro, med_qa, tcm, finance_benchmark_mcq, gsmath)."
+    )
+
+
+def get_task_prompt(task: str) -> str | None:
+    return {
+        "gsm8k": IGSM_PROMPT,
+        "igsm": IGSM_PROMPT,
+        "mmlu_pro": MMLU_PRO_PROMPT,
+        "tcm": TCM_PROMPT,
+        "finance_benchmark_mcq": FINANCE_MCQ_PROMPT,
+        "med_qa": MED_QA_PROMPT,
+        "gsmath": GSMATH_PROMPT,
+        "countdown": None,
+        "medcalc": None,
+    }.get(task, None)
+
+
+def load_jsonl_or_json(test_file: str) -> list[dict[str, Any]]:
+    with open(test_file, "r", encoding="utf-8") as f:
+        first_char = ""
+        while True:
+            ch = f.read(1)
+            if not ch or not ch.isspace():
+                first_char = ch
+                break
+        f.seek(0)
+        if first_char == "[":
+            return json.load(f)
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def prepare_messages(datasets: list[dict[str, Any]], prompt_suffix: str | None = None) -> list[list[dict[str, str]]]:
+    batch_messages: list[list[dict[str, str]]] = []
+    for item in datasets:
+        # Copy dict so original `datasets` is never mutated in place
+        user_msg = dict(item["messages"][0])
+        if prompt_suffix is not None:
+            user_msg["content"] = f"{user_msg['content']} {prompt_suffix}"
+        batch_messages.append([user_msg])
+    return batch_messages
+
+
+def grade_sample(task: str, data: dict[str, Any], response: str) -> tuple[bool, Any, Any, dict[str, Any]]:
+    extra_info: dict[str, Any] = {}
+    gt = data["messages"][1]["content"] if "messages" in data and len(data["messages"]) > 1 else ""
+    if task in ("gsm8k", "igsm"):
+        ok, pred, gt_ans = is_right_gsm8k(response, gt)
+    elif task in ("mmlu_pro", "tcm", "finance_benchmark_mcq", "med_qa"):
+        ok, pred, gt_ans = is_right_mcq(response, gt)
+    elif task == "countdown":
+        gt_y = data["y"]
+        nums = data["x"]
+        extra_info["nums"] = nums
+        ok, pred, gt_ans = is_right_countdown(response, gt_y, nums)
+    elif task == "medcalc":
+        ub, lb = data["upper_bound"], data["lower_bound"]
+        extra_info.update({"upper_bound": ub, "lower_bound": lb})
+        ok, pred, gt_ans = is_right_medcalc(response, gt, upper=ub, lower=lb)
+    elif task == "gsmath":
+        ok, pred, gt_ans = is_right_gsmath(response, gt)
+    else:
+        raise ValueError(f"Unsupported task: {task}")
+    return ok, pred, gt_ans, extra_info
+
+
+# ==============================================================================
+# vLLM Batch Evaluator
+# ==============================================================================
+
+class VLLMBatchEvaluator:
+    def __init__(self, model_path: str, gpu_memory_utilization: float, max_model_len: int):
+        cuda_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        num_gpus = len([d for d in cuda_devices.split(",") if d.strip()]) if cuda_devices else torch.cuda.device_count()
+        num_gpus = max(num_gpus, 1)
+
+        low = model_path.lower()
+        if "qwen" in low:
+            self.stop_tokens = ["<|endoftext|>", "<|im_end|>"]
+        else:
+            self.stop_tokens = ["<|eot_id|>", "<|end_of_text|>", "<|im_end|>"]
+
+        print(f"[vLLM] Loading {model_path} (tp={num_gpus}, max_model_len={max_model_len})")
+        self.llm = LLM(
+            model=model_path,
+            trust_remote_code=True,
+            max_model_len=max_model_len,
+            tensor_parallel_size=num_gpus,
+            gpu_memory_utilization=gpu_memory_utilization,
+            enforce_eager=True,
+            max_num_seqs=512,
+            enable_prefix_caching=True,
+            dtype=torch.bfloat16,
+        )
+
+    def generate(self, batch_messages: list[list[dict[str, str]]], max_tokens: int, temperature: float) -> list[str]:
+        sampling_params = SamplingParams(
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stop=self.stop_tokens,
+            n=1,
+        )
+        outputs = self.llm.chat(messages=batch_messages, sampling_params=sampling_params, use_tqdm=True)
+        return [out.outputs[0].text if (out and out.outputs) else "" for out in outputs]
+
+    def close(self) -> None:
+        del self.llm
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def discover_checkpoints(run_dir: str) -> list[str]:
+    """Discovers stage_0, stage_1, ..., final_model inside a training output directory."""
+    ckpts: list[tuple[int, str]] = []
+    for entry in os.listdir(run_dir):
+        full = os.path.join(run_dir, entry)
+        if not os.path.isdir(full):
+            continue
+        if entry.startswith("stage_"):
+            try:
+                idx = int(entry.split("_")[-1])
+                ckpts.append((idx, full))
+            except ValueError:
+                pass
+        elif entry == "final_model":
+            ckpts.append((10**9, full))
+    ckpts.sort(key=lambda x: x[0])
+    return [p for _, p in ckpts]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Clean vLLM Batch Evaluator for Anchored Recovery")
+    parser.add_argument("--model_path", type=str, default=None, help="Single model checkpoint path")
+    parser.add_argument("--run_dir", type=str, default=None, help="Training run directory to batch-evaluate all stage_* and final_model checkpoints")
+    parser.add_argument("--test_files", type=str, nargs="+", required=True, help="One or more .jsonl/.json test files")
+    parser.add_argument("--task", type=str, default=None, help="Optional explicit task override (used when single test file)")
+    parser.add_argument("--max_tokens", type=int, default=4096, help="Max generated tokens per response")
+    parser.add_argument("--max_model_len", type=int, default=8192, help="vLLM total context length (prompt + output)")
+    parser.add_argument("--temperature", type=float, default=0.0, help="Decoding temperature (default: 0.0 greedy)")
+    parser.add_argument("--gpu_memory_utilization", type=float, default=0.8)
+    parser.add_argument("--output_dir", type=str, default="./eval_results", help="Directory for responses and summary TSV")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.model_path is None and args.run_dir is None:
+        raise ValueError("Specify either --model_path or --run_dir.")
+
+    model_paths = [args.model_path] if args.model_path else discover_checkpoints(args.run_dir)
+    if not model_paths:
+        raise ValueError(f"No checkpoints found in {args.run_dir}")
+
+    os.makedirs(args.output_dir, exist_ok=True)
+    summary_tsv = os.path.join(args.output_dir, "eval_summary.tsv")
+    eff_max_model_len = max(args.max_model_len, args.max_tokens + 2048)
+
+    # Preload all test sets once
+    loaded_tasks: list[tuple[str, str, list[dict[str, Any]], list[list[dict[str, str]]]]] = []
+    for tf in args.test_files:
+        task = infer_task_name(tf, args.task if len(args.test_files) == 1 else None)
+        ds = load_jsonl_or_json(tf)
+        msgs = prepare_messages(ds, prompt_suffix=get_task_prompt(task))
+        loaded_tasks.append((task, tf, ds, msgs))
+
+    summary_rows: list[tuple[str, str, float, float]] = []
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    for mp in model_paths:
+        evaluator = VLLMBatchEvaluator(mp, args.gpu_memory_utilization, eff_max_model_len)
+        ckpt_tag = os.path.basename(mp.rstrip("/"))
+        for task, tf, ds, msgs in loaded_tasks:
+            responses = evaluator.generate(msgs, max_tokens=args.max_tokens, temperature=args.temperature)
+
+            resp_dir = os.path.join(args.output_dir, "responses", task)
+            os.makedirs(resp_dir, exist_ok=True)
+            resp_file = os.path.join(resp_dir, f"{ckpt_tag}_{ts}.jsonl")
+
+            correct = 0
+            empty_cnt = 0
+            with open(resp_file, "w", encoding="utf-8") as wf:
+                for data, resp in zip(ds, responses):
+                    ok, pred, gt_ans, extra = grade_sample(task, data, resp)
+                    if pred is None or pred == "" or pred == "-1000000000":
+                        empty_cnt += 1
+                    correct += int(ok)
+                    wf.write(
+                        json.dumps(
+                            {
+                                "prompt": data["messages"][0]["content"],
+                                "is_right": ok,
+                                "extracted_gt": gt_ans,
+                                "extracted_pred": pred,
+                                "prediction": resp,
+                                "extra_info": extra,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+
+            acc = correct / max(len(ds), 1)
+            empty_rate = empty_cnt / max(len(ds), 1)
+            summary_rows.append((ckpt_tag, task, acc, empty_rate))
+
+            with open(summary_tsv, "a", encoding="utf-8") as sf:
+                sf.write(f"{mp}\t{task}\t{acc:.4f}\t{empty_rate:.4f}\t{tf}\t{args.max_tokens}\t{args.temperature}\n")
+
+            print(f"[{ckpt_tag} | {task}] Acc = {correct}/{len(ds)} ({acc:.4f}) | Empty = {empty_cnt}/{len(ds)} ({empty_rate:.4f}) -> {resp_file}")
+
+        evaluator.close()
+
+    print("\n=== Evaluation Summary ===")
+    print(f"{'Checkpoint':<25} {'Task':<20} {'Acc':>8} {'Empty':>8}")
+    for ckpt_tag, task, acc, empty_rate in summary_rows:
+        print(f"{ckpt_tag:<25} {task:<20} {acc:>8.4f} {empty_rate:>8.4f}")
+
+
+if __name__ == "__main__":
+    main()

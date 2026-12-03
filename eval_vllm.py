@@ -4,6 +4,7 @@ import gc
 import json
 import os
 import re
+import sys
 from typing import Any
 
 import torch
@@ -35,6 +36,10 @@ Please answer strictly in accordance with the above format.
 
 IGSM_PROMPT = """
 Let's think step by step and output the final answer in \\boxed{}.
+"""
+
+MATH_PROMPT = """
+Please reason step by step, and put your final answer within \\boxed{}.
 """
 
 GSMATH_PROMPT = """
@@ -253,6 +258,64 @@ def is_right_gsmath(prediction: str, ground_truth: str) -> tuple[bool, str, str]
     return False, pred, gt
 
 
+_MATH_GRADER_CACHE: dict[str, tuple[Any, str]] = {}
+
+
+def _get_math_grader(backend: str = "math_verify") -> tuple[Any, str]:
+    """Loads official MATH grader from evaluation/eval_math.py with graceful fallback."""
+    if backend in _MATH_GRADER_CACHE:
+        return _MATH_GRADER_CACHE[backend]
+
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    if repo_dir not in sys.path:
+        sys.path.insert(0, repo_dir)
+
+    from evaluation.eval_math import (
+        build_math_verify_grader,
+        grade_with_hendrycks,
+        last_boxed_only_string,
+        normalize_simple,
+        remove_boxed,
+    )
+
+    try:
+        if backend == "math_verify":
+            grader_fn = build_math_verify_grader()
+            _MATH_GRADER_CACHE[backend] = (grader_fn, "math_verify")
+            return _MATH_GRADER_CACHE[backend]
+        elif backend == "hendrycks":
+            import math_equivalence  # noqa: F401
+
+            _MATH_GRADER_CACHE[backend] = (grade_with_hendrycks, "hendrycks")
+            return _MATH_GRADER_CACHE[backend]
+        else:
+            raise ValueError(f"Unsupported math_grader: {backend}")
+    except ImportError as exc:
+        print(
+            f"[Warn] Official MATH grader '{backend}' unavailable ({exc}). "
+            "Falling back to boxed exact-match; run evaluation/eval_math.py on the saved JSONL for official grading."
+        )
+
+        def _fallback_grader(pred_text: str, gold_answer: str) -> tuple[bool, str]:
+            boxed = last_boxed_only_string(pred_text)
+            extracted = remove_boxed(boxed) if boxed is not None else ""
+            if not extracted:
+                return False, ""
+            return normalize_simple(extracted) == normalize_simple(gold_answer), extracted
+
+        _MATH_GRADER_CACHE[backend] = (_fallback_grader, "fallback_exact_match")
+        return _MATH_GRADER_CACHE[backend]
+
+
+def is_right_math(
+    prediction: str, ground_truth: str, grader_backend: str = "math_verify"
+) -> tuple[bool, str | None, str, str]:
+    gt = str(ground_truth).strip()
+    grader_fn, used_backend = _get_math_grader(grader_backend)
+    ok, parsed_pred = grader_fn(prediction, gt)
+    return bool(ok), parsed_pred, gt, used_backend
+
+
 # ==============================================================================
 # Task Routing & Dataset Loading
 # ==============================================================================
@@ -270,13 +333,14 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         "gsmath",
         "gsm8k",
         "igsm",
+        "math",
         "tcm",
     ):
         if key in low:
             return key
     raise ValueError(
         f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
-        "(one of: igsm, gsm8k, countdown, medcalc, mmlu_pro, med_qa, tcm, finance_benchmark_mcq, gsmath)."
+        "(one of: igsm, gsm8k, math, countdown, medcalc, mmlu_pro, med_qa, tcm, finance_benchmark_mcq, gsmath)."
     )
 
 
@@ -284,6 +348,7 @@ def get_task_prompt(task: str) -> str | None:
     return {
         "gsm8k": IGSM_PROMPT,
         "igsm": IGSM_PROMPT,
+        "math": MATH_PROMPT,
         "mmlu_pro": MMLU_PRO_PROMPT,
         "tcm": TCM_PROMPT,
         "finance_benchmark_mcq": FINANCE_MCQ_PROMPT,
@@ -319,11 +384,24 @@ def prepare_messages(datasets: list[dict[str, Any]], prompt_suffix: str | None =
     return batch_messages
 
 
-def grade_sample(task: str, data: dict[str, Any], response: str) -> tuple[bool, Any, Any, dict[str, Any]]:
+def grade_sample(
+    task: str,
+    data: dict[str, Any],
+    response: str,
+    math_grader: str = "math_verify",
+) -> tuple[bool, Any, Any, dict[str, Any]]:
     extra_info: dict[str, Any] = {}
     gt = data["messages"][1]["content"] if "messages" in data and len(data["messages"]) > 1 else ""
     if task in ("gsm8k", "igsm"):
         ok, pred, gt_ans = is_right_gsm8k(response, gt)
+    elif task == "math":
+        if not gt:
+            for key in ("answer", "gold", "label", "target"):
+                if key in data and data[key] is not None:
+                    gt = str(data[key]).strip()
+                    break
+        ok, pred, gt_ans, used_backend = is_right_math(response, gt, grader_backend=math_grader)
+        extra_info["grader"] = used_backend
     elif task in ("mmlu_pro", "tcm", "finance_benchmark_mcq", "med_qa"):
         ok, pred, gt_ans = is_right_mcq(response, gt)
     elif task == "countdown":
@@ -413,6 +491,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run_dir", type=str, default=None, help="Training run directory to batch-evaluate all stage_* and final_model checkpoints")
     parser.add_argument("--test_files", type=str, nargs="+", required=True, help="One or more .jsonl/.json test files")
     parser.add_argument("--task", type=str, default=None, help="Optional explicit task override (used when single test file)")
+    parser.add_argument(
+        "--math_grader",
+        type=str,
+        default="math_verify",
+        choices=["math_verify", "hendrycks"],
+        help="Official grader backend for MATH task (reuses evaluation/eval_math.py)",
+    )
     parser.add_argument("--max_tokens", type=int, default=4096, help="Max generated tokens per response")
     parser.add_argument("--max_model_len", type=int, default=8192, help="vLLM total context length (prompt + output)")
     parser.add_argument("--temperature", type=float, default=0.0, help="Decoding temperature (default: 0.0 greedy)")
@@ -458,14 +543,15 @@ def main() -> None:
             correct = 0
             empty_cnt = 0
             with open(resp_file, "w", encoding="utf-8") as wf:
-                for data, resp in zip(ds, responses):
-                    ok, pred, gt_ans, extra = grade_sample(task, data, resp)
-                    if pred is None or pred == "" or pred == "-1000000000":
+                for idx, (data, resp) in enumerate(zip(ds, responses)):
+                    ok, pred, gt_ans, extra = grade_sample(task, data, resp, math_grader=args.math_grader)
+                    if pred is None or pred == "" or pred == "[]" or pred == "-1000000000":
                         empty_cnt += 1
                     correct += int(ok)
                     wf.write(
                         json.dumps(
                             {
+                                "index": idx,
                                 "prompt": data["messages"][0]["content"],
                                 "is_right": ok,
                                 "extracted_gt": gt_ans,
@@ -486,6 +572,8 @@ def main() -> None:
                 sf.write(f"{mp}\t{task}\t{acc:.4f}\t{empty_rate:.4f}\t{tf}\t{args.max_tokens}\t{args.temperature}\n")
 
             print(f"[{ckpt_tag} | {task}] Acc = {correct}/{len(ds)} ({acc:.4f}) | Empty = {empty_cnt}/{len(ds)} ({empty_rate:.4f}) -> {resp_file}")
+            if task == "math":
+                print(f"  -> Official eval_math.py command: python evaluation/eval_math.py --gold-file {tf} --pred-file {resp_file}")
 
         evaluator.close()
 

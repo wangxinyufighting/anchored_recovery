@@ -27,6 +27,8 @@ def compute_token_alpha(
     token_alpha_min: float = 0.05,
     token_alpha_max: float = 0.90,
     token_alpha_tau: float = 0.15,
+    target_ids: torch.Tensor | None = None,
+    token_kl_delta: float = 0.10,
 ) -> torch.Tensor:
     """
     Computes per-token interpolation weight alpha_t(h) of shape [N_chunk, 1] in float32.
@@ -35,6 +37,11 @@ def compute_token_alpha(
                       high alpha on domain-divergent tokens, low alpha on shared general tokens.
     - 'entropy_gain': gates alpha by max(0, H(p_ref) - H(p_sft));
                       high alpha only where SFT is strictly more confident than ref/base.
+    - 'excess_prob':  closed-form likelihood attribution max(0, 1 - p_ref(y*) / p_sft(y*));
+                      zero update wherever ref already predicts y* at least as well as SFT.
+    - 'kl_trust':     closed-form KL trust-region step min(1, delta / (KL(p_sft || p_ref) + eps));
+                      guarantees KL(q_alpha || p_ref) <= delta in probability space.
+    - 'trust_excess': combines 'excess_prob' and 'kl_trust' via elementwise minimum.
     """
     n_tok = z_ref.size(0)
     if token_alpha_mode == "fixed":
@@ -44,8 +51,29 @@ def compute_token_alpha(
     log_p_sft = F.log_softmax(z_sft, dim=-1)
     p_ref = log_p_ref.exp()
     p_sft = log_p_sft.exp()
-    tau = max(float(token_alpha_tau), 1e-6)
 
+    if token_alpha_mode in ("excess_prob", "kl_trust", "trust_excess"):
+        alpha_excess = None
+        alpha_trust = None
+        if token_alpha_mode in ("excess_prob", "trust_excess"):
+            if target_ids is None:
+                raise ValueError(f"token_alpha_mode='{token_alpha_mode}' requires target_ids.")
+            idx = target_ids.unsqueeze(-1)
+            log_p_ref_y = log_p_ref.gather(dim=-1, index=idx)
+            log_p_sft_y = log_p_sft.gather(dim=-1, index=idx)
+            log_ratio = (log_p_ref_y - log_p_sft_y).clamp(max=0.0)
+            alpha_excess = (1.0 - torch.exp(log_ratio)).clamp(0.0, 1.0)
+        if token_alpha_mode in ("kl_trust", "trust_excess"):
+            kl_sft_to_ref = (p_sft * (log_p_sft - log_p_ref)).sum(dim=-1, keepdim=True).clamp(min=0.0)
+            delta = max(float(token_kl_delta), 1e-6)
+            alpha_trust = (delta / (kl_sft_to_ref + 1e-6)).clamp(0.0, 1.0)
+        if token_alpha_mode == "excess_prob":
+            return alpha_excess
+        if token_alpha_mode == "kl_trust":
+            return alpha_trust
+        return torch.minimum(alpha_excess, alpha_trust)
+
+    tau = max(float(token_alpha_tau), 1e-6)
     if token_alpha_mode == "jsd_gate":
         log_half = -math.log(2.0)
         log_m = torch.logsumexp(torch.stack([log_p_ref + log_half, log_p_sft + log_half], dim=0), dim=0)
@@ -103,6 +131,7 @@ def _chunk_divergence_step(
     sft_h: torch.Tensor,
     sft_weight: torch.Tensor,
     sft_bias: torch.Tensor | None,
+    target_ids: torch.Tensor | None,
     alpha: float,
     beta: float,
     temperature: float,
@@ -111,6 +140,7 @@ def _chunk_divergence_step(
     token_alpha_min: float = 0.05,
     token_alpha_max: float = 0.90,
     token_alpha_tau: float = 0.15,
+    token_kl_delta: float = 0.10,
 ) -> torch.Tensor:
     """Exact full-vocabulary Forward KL / Reverse KL / Generalized JSD for one token chunk."""
     z_s = F.linear(s_h, s_weight, s_bias).float() / temperature
@@ -130,6 +160,8 @@ def _chunk_divergence_step(
                 token_alpha_min=token_alpha_min,
                 token_alpha_max=token_alpha_max,
                 token_alpha_tau=token_alpha_tau,
+                target_ids=target_ids,
+                token_kl_delta=token_kl_delta,
             )
         )
         log_q = _compute_anchor_log_probs(z_ref, z_sft, alpha=alpha_eff, interp_space=interp_space)
@@ -171,13 +203,15 @@ def compute_exact_anchored_loss(
     token_alpha_min: float = 0.05,
     token_alpha_max: float = 0.90,
     token_alpha_tau: float = 0.15,
+    token_kl_delta: float = 0.10,
 ) -> tuple[torch.Tensor, int]:
     """
     Lossless, memory-efficient Anchored Learning loss:
     1. Runs backbones only (never projects prompt or padding tokens through lm_head).
     2. Computes exact full-vocabulary KL/JSD in token chunks with activation checkpointing,
        keeping peak logit memory under ~300MB with ZERO Top-K truncation error.
-    3. Optionally adapts alpha_t(h) per token via JSD divergence or SFT entropy gain.
+    3. Optionally adapts alpha_t(h) per token via JSD, entropy gain, or closed-form
+       likelihood attribution / KL trust-region schedules.
     """
     s_backbone, s_head = unwrap_backbone_and_head(student_model)
     ref_backbone, ref_head = unwrap_backbone_and_head(ref_model)
@@ -185,6 +219,7 @@ def compute_exact_anchored_loss(
 
     shift_labels = labels[:, 1:]
     valid_mask = shift_labels != -100  # [B, L-1]
+    valid_targets = shift_labels[valid_mask]  # [N_valid]
 
     # 1. Student backbone forward (with grad)
     s_out = s_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
@@ -217,6 +252,7 @@ def compute_exact_anchored_loss(
         s_h_c = valid_s_h[c_start:c_end]
         r_h_c = valid_ref_h[c_start:c_end]
         t_h_c = valid_sft_h[c_start:c_end]
+        y_c = valid_targets[c_start:c_end]
 
         if valid_s_h.requires_grad:
             chunk_div = checkpoint(
@@ -230,6 +266,7 @@ def compute_exact_anchored_loss(
                 t_h_c,
                 t_w,
                 t_b,
+                y_c,
                 alpha,
                 beta,
                 eff_temp,
@@ -238,6 +275,7 @@ def compute_exact_anchored_loss(
                 token_alpha_min,
                 token_alpha_max,
                 token_alpha_tau,
+                token_kl_delta,
                 use_reentrant=False,
             )
         else:
@@ -251,6 +289,7 @@ def compute_exact_anchored_loss(
                 t_h_c,
                 t_w,
                 t_b,
+                y_c,
                 alpha,
                 beta,
                 eff_temp,
@@ -259,6 +298,7 @@ def compute_exact_anchored_loss(
                 token_alpha_min,
                 token_alpha_max,
                 token_alpha_tau,
+                token_kl_delta,
             )
         total_div = total_div + chunk_div
 

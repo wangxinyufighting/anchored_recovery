@@ -59,12 +59,19 @@ def parse_args() -> argparse.Namespace:
         "--token_alpha_mode",
         type=str,
         default="fixed",
-        choices=["fixed", "jsd_gate", "entropy_gain"],
-        help="fixed: global scalar alpha; jsd_gate: adapt alpha by JSD(p_ref, p_sft); entropy_gain: adapt by max(0, H_ref - H_sft)",
+        choices=["fixed", "jsd_gate", "entropy_gain", "excess_prob", "kl_trust", "trust_excess"],
+        help=(
+            "fixed: global scalar alpha; jsd_gate: adapt by JSD(p_ref, p_sft); "
+            "entropy_gain: adapt by max(0, H_ref - H_sft); "
+            "excess_prob: closed-form max(0, 1 - p_ref(y*)/p_sft(y*)); "
+            "kl_trust: closed-form min(1, delta / KL(p_sft || p_ref)); "
+            "trust_excess: min(excess_prob, kl_trust)"
+        ),
     )
     parser.add_argument("--token_alpha_min", type=float, default=0.05, help="Lower bound alpha_min for non-critical tokens")
     parser.add_argument("--token_alpha_max", type=float, default=0.90, help="Upper bound alpha_max for domain-critical tokens")
     parser.add_argument("--token_alpha_tau", type=float, default=0.15, help="Temperature/scale tau in 1 - exp(-score / tau)")
+    parser.add_argument("--token_kl_delta", type=float, default=0.10, help="Per-token trust-region KL budget delta (nats) for kl_trust and trust_excess")
 
     # Optimization & memory (tuned for 2x48GB GPUs in bf16)
     parser.add_argument("--learning_rate", type=float, default=1e-5)
@@ -190,8 +197,12 @@ def main() -> None:
 
     run_ts = os.environ.get("RUN_TS", datetime.now().strftime("%Y%m%d_%H%M"))
     extra_tag = ""
-    if args.token_alpha_mode != "fixed":
+    if args.token_alpha_mode in ("jsd_gate", "entropy_gain"):
         extra_tag += f"+{args.token_alpha_mode}_t{args.token_alpha_tau:g}"
+    elif args.token_alpha_mode in ("kl_trust", "trust_excess"):
+        extra_tag += f"+{args.token_alpha_mode}_d{args.token_kl_delta:g}"
+    elif args.token_alpha_mode == "excess_prob":
+        extra_tag += "+excess_prob"
     if args.attn_lr_ratio != 1.0:
         extra_tag += f"+attnlr{args.attn_lr_ratio:g}"
     run_name = f"{args.exp_name}+{args.mode}+T{eff_stages}xK{eff_epochs}+a{stage_alpha:.3f}+eta{ideal_eta:.4f}{extra_tag}+{run_ts}"
@@ -384,6 +395,7 @@ def main() -> None:
                         token_alpha_min=args.token_alpha_min,
                         token_alpha_max=args.token_alpha_max,
                         token_alpha_tau=args.token_alpha_tau,
+                        token_kl_delta=args.token_kl_delta,
                     )
                     accelerator.backward(loss)
                     if accelerator.sync_gradients:
@@ -430,6 +442,7 @@ def main() -> None:
                 token_alpha_min=args.token_alpha_min,
                 token_alpha_max=args.token_alpha_max,
                 token_alpha_tau=args.token_alpha_tau,
+                token_kl_delta=args.token_kl_delta,
             )
             stage_metrics.update(dom_m)
 

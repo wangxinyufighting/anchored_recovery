@@ -68,6 +68,7 @@ def evaluate_domain_probe(
     token_alpha_min: float = 0.05,
     token_alpha_max: float = 0.90,
     token_alpha_tau: float = 0.15,
+    token_kl_delta: float = 0.10,
 ) -> dict[str, float]:
     """
     Evaluates exact Table-4 stage diagnostics on a fixed subset of target-domain samples:
@@ -127,6 +128,8 @@ def evaluate_domain_probe(
                 token_alpha_min=token_alpha_min,
                 token_alpha_max=token_alpha_max,
                 token_alpha_tau=token_alpha_tau,
+                target_ids=y_c,
+                token_kl_delta=token_kl_delta,
             )
             log_q = _compute_anchor_log_probs(z_r, z_t, alpha=alpha_tok, interp_space=interp_space)
 

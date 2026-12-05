@@ -10,12 +10,13 @@ from accelerate import Accelerator
 from accelerate.utils import set_seed
 import torch
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 from tqdm.auto import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
 from data import DynamicPaddingCollator, LengthGroupedDistributedSampler, PreTokenizedChatDataset
 from diagnostics import compute_parameter_drift, evaluate_domain_probe, evaluate_general_probe
-from losses import compute_exact_anchored_loss
+from losses import AnchoredStudentWrapper, compute_exact_anchored_loss
 
 
 def parse_args() -> argparse.Namespace:
@@ -89,7 +90,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_length", type=int, default=4096)
     parser.add_argument("--logit_chunk_size", type=int, default=256, help="Token chunk size for exact full-vocab lm_head KL")
     parser.add_argument("--use_8bit_adam", action="store_true", help="Use bitsandbytes 8-bit AdamW (for plain DDP without DeepSpeed)")
-    parser.add_argument("--torch_dtype", type=str, default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    parser.add_argument(
+        "--torch_dtype",
+        type=str,
+        default="bfloat16",
+        choices=["bfloat16", "float16", "float32"],
+        help="Compute AMP dtype and frozen ref/sft model dtype (default: bfloat16)",
+    )
+    parser.add_argument(
+        "--student_dtype",
+        type=str,
+        default="float32",
+        choices=["float32", "bfloat16", "float16"],
+        help="Trainable student master-weight dtype (default: float32 to avoid bf16 small-LR underflow)",
+    )
+    parser.add_argument(
+        "--group_by_length",
+        action="store_true",
+        help="Use LengthGroupedDistributedSampler instead of standard uniform DistributedSampler",
+    )
     parser.add_argument("--attn_implementation", type=str, default="sdpa", choices=["sdpa", "flash_attention_2", "eager"])
     parser.add_argument("--seed", type=int, default=42)
 
@@ -174,7 +193,8 @@ def main() -> None:
     set_seed(args.seed)
 
     dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
-    model_dtype = dtype_map[args.torch_dtype]
+    ref_dtype = dtype_map[args.torch_dtype]
+    student_dtype = dtype_map[args.student_dtype]
     mp_map = {"bfloat16": "bf16", "float16": "fp16", "float32": "no"}
 
     accelerator = Accelerator(
@@ -228,7 +248,9 @@ def main() -> None:
         accelerator.print(
             f"[Start] mode={args.mode} | stages={eff_stages} x epochs={eff_epochs} | "
             f"stage_alpha={stage_alpha:.4f} | ideal_eta={ideal_eta:.4f} | "
-            f"global_bs={args.per_device_train_batch_size * args.gradient_accumulation_steps * accelerator.num_processes}"
+            f"global_bs={args.per_device_train_batch_size * args.gradient_accumulation_steps * accelerator.num_processes} | "
+            f"student_dtype={args.student_dtype} | ref_amp_dtype={args.torch_dtype} | "
+            f"group_by_length={args.group_by_length}"
         )
     accelerator.wait_for_everyone()
 
@@ -261,21 +283,21 @@ def main() -> None:
             general_probe_ds, batch_size=args.probe_batch_size, shuffle=False, collate_fn=collator
         )
 
-    # 2. Load frozen SFT endpoint & frozen reference model (stay bf16 eval on GPU across all stages)
+    # 2. Load frozen SFT endpoint & frozen reference model (stay ref_dtype eval on GPU across all stages)
     accelerator.print("[Models] Loading frozen SFT endpoint and initial base reference...")
-    sft_model = load_causal_lm(args.teacher_model_path, dtype=model_dtype, attn_impl=args.attn_implementation)
+    sft_model = load_causal_lm(args.teacher_model_path, dtype=ref_dtype, attn_impl=args.attn_implementation)
     sft_model.requires_grad_(False)
     sft_model.eval()
     sft_model.to(device)
 
-    ref_model = load_causal_lm(args.student_model_path, dtype=model_dtype, attn_impl=args.attn_implementation)
+    ref_model = load_causal_lm(args.student_model_path, dtype=ref_dtype, attn_impl=args.attn_implementation)
     ref_model.requires_grad_(False)
     ref_model.eval()
     ref_model.to(device)
 
-    # Keep a lightweight CPU bf16 copy of base weights (~6GB RAM for 3B) for exact base-relative probes
+    # Keep a lightweight CPU copy of base weights for exact base-relative probes
     base_cpu_state = {k: v.detach().cpu().clone() for k, v in ref_model.state_dict().items()}
-    current_student_cpu_state = base_cpu_state
+    current_student_cpu_state: dict[str, torch.Tensor] | None = None
 
     # 3. Pre-training baseline probe (Base & SFT endpoints on domain + general)
     if accelerator.is_main_process:
@@ -312,21 +334,34 @@ def main() -> None:
     for stage_t in range(eff_stages):
         accelerator.print(f"\n{'=' * 72}\nStage {stage_t + 1}/{eff_stages} | mode={args.mode} | alpha={stage_alpha:.4f}\n{'=' * 72}")
 
-        # Build fresh student model initialized from previous stage weights
-        student_model = load_causal_lm(args.student_model_path, dtype=model_dtype, attn_impl=args.attn_implementation)
-        if stage_t > 0:
+        # Build fresh student model in student_dtype (default fp32 master weights) initialized from previous stage
+        student_model = load_causal_lm(args.student_model_path, dtype=student_dtype, attn_impl=args.attn_implementation)
+        if stage_t > 0 and current_student_cpu_state is not None:
             student_model.load_state_dict(current_student_cpu_state, strict=True)
         student_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         student_model.enable_input_require_grads()
         student_model.train()
 
-        sampler = LengthGroupedDistributedSampler(
-            lengths=train_dataset.lengths,
-            batch_size=args.per_device_train_batch_size,
-            num_replicas=accelerator.num_processes,
-            rank=accelerator.process_index,
-            seed=args.seed + stage_t * 1000,
-        )
+        # Wrap student so backbone + chunked lm_head KL execute INSIDE DDP / DeepSpeed forward()
+        student_wrapper = AnchoredStudentWrapper(student_model)
+
+        if args.group_by_length:
+            sampler = LengthGroupedDistributedSampler(
+                lengths=train_dataset.lengths,
+                batch_size=args.per_device_train_batch_size,
+                num_replicas=accelerator.num_processes,
+                rank=accelerator.process_index,
+                seed=args.seed + stage_t * 1000,
+            )
+        else:
+            sampler = DistributedSampler(
+                train_dataset,
+                num_replicas=accelerator.num_processes,
+                rank=accelerator.process_index,
+                shuffle=True,
+                seed=args.seed + stage_t * 1000,
+                drop_last=False,
+            )
         train_loader = DataLoader(
             train_dataset,
             batch_size=args.per_device_train_batch_size,
@@ -344,16 +379,16 @@ def main() -> None:
             == "cpu"
         )
         optimizer = build_optimizer(
-            student_model,
+            student_wrapper,
             lr=args.learning_rate,
             weight_decay=args.weight_decay,
             attn_lr_ratio=args.attn_lr_ratio,
             use_8bit_adam=args.use_8bit_adam,
             use_ds_cpu_adam=use_ds_cpu_adam,
         )
-        # Prepare student + optimizer first, then attach lr_scheduler to the underlying optimizer
+        # Prepare student_wrapper + optimizer first, then attach lr_scheduler to the underlying optimizer
         # and step it explicitly on sync_gradients (works for both plain DDP and DeepSpeed without double-stepping).
-        student_model, optimizer = accelerator.prepare(student_model, optimizer)
+        student_wrapper, optimizer = accelerator.prepare(student_wrapper, optimizer)
         steps_per_epoch = math.ceil(len(train_loader) / args.gradient_accumulation_steps)
         total_opt_steps = max(steps_per_epoch * eff_epochs, 1)
         warmup_steps = int(total_opt_steps * args.warmup_ratio)
@@ -363,63 +398,96 @@ def main() -> None:
         )
 
         global_step = 0
-        running_loss = 0.0
-        running_steps = 0
+        running_loss_sum = 0.0
+        running_tokens = 0
+        grad_accum = args.gradient_accumulation_steps
 
         for epoch in range(eff_epochs):
             sampler.set_epoch(epoch)
             pbar = tqdm(
-                train_loader,
+                total=len(train_loader),
                 desc=f"Stage {stage_t} Epoch {epoch + 1}/{eff_epochs}",
                 disable=not accelerator.is_main_process,
             )
-            for batch in pbar:
-                input_ids = batch["input_ids"].to(device, non_blocking=True)
-                attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-                labels = batch["labels"].to(device, non_blocking=True)
+            loader_iter = iter(train_loader)
+            while True:
+                window: list[dict[str, torch.Tensor]] = []
+                for _ in range(grad_accum):
+                    try:
+                        window.append(next(loader_iter))
+                    except StopIteration:
+                        break
+                if not window:
+                    break
 
-                with accelerator.accumulate(student_model):
-                    loss, _ = compute_exact_anchored_loss(
-                        student_model=student_model,
-                        ref_model=ref_model,
-                        sft_model=sft_model,
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        labels=labels,
-                        alpha=stage_alpha,
-                        beta=args.beta,
-                        temperature=args.temperature,
-                        interp_space=args.interp_space,
-                        logit_chunk_size=args.logit_chunk_size,
-                        token_alpha_mode=args.token_alpha_mode,
-                        token_alpha_min=args.token_alpha_min,
-                        token_alpha_max=args.token_alpha_max,
-                        token_alpha_tau=args.token_alpha_tau,
-                        token_kl_delta=args.token_kl_delta,
-                    )
-                    accelerator.backward(loss)
-                    if accelerator.sync_gradients:
-                        accelerator.clip_grad_norm_(student_model.parameters(), args.max_grad_norm)
-                    optimizer.step()
-                    if accelerator.sync_gradients:
-                        lr_scheduler.step()
-                    optimizer.zero_grad()
+                # Exact cross-rank, cross-microbatch token-level loss normalization
+                is_full_window = len(window) == grad_accum
+                if is_full_window:
+                    local_window_tokens = sum(int((b["labels"][:, 1:] != -100).sum().item()) for b in window)
+                    total_window_tokens = accelerator.reduce(
+                        torch.tensor(local_window_tokens, device=device, dtype=torch.float32),
+                        reduction="sum",
+                    ).clamp(min=1.0)
+                    window_scale = float(grad_accum * accelerator.num_processes) / total_window_tokens
+                else:
+                    window_scale = None
 
-                running_loss += float(loss.detach().item())
-                running_steps += 1
-                if accelerator.sync_gradients:
-                    global_step += 1
-                    if accelerator.is_main_process and global_step % args.log_steps == 0:
-                        avg_l = running_loss / max(running_steps, 1)
-                        cur_lr = lr_scheduler.get_last_lr()[0]
-                        pbar.set_postfix(loss=f"{avg_l:.4f}", lr=f"{cur_lr:.2e}")
-                        running_loss = 0.0
-                        running_steps = 0
+                for batch in window:
+                    input_ids = batch["input_ids"].to(device, non_blocking=True)
+                    attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+                    labels = batch["labels"].to(device, non_blocking=True)
+
+                    with accelerator.accumulate(student_wrapper):
+                        with accelerator.autocast():
+                            loss_sum, n_valid = compute_exact_anchored_loss(
+                                student_model=student_wrapper,
+                                ref_model=ref_model,
+                                sft_model=sft_model,
+                                input_ids=input_ids,
+                                attention_mask=attention_mask,
+                                labels=labels,
+                                alpha=stage_alpha,
+                                beta=args.beta,
+                                temperature=args.temperature,
+                                interp_space=args.interp_space,
+                                logit_chunk_size=args.logit_chunk_size,
+                                token_alpha_mode=args.token_alpha_mode,
+                                token_alpha_min=args.token_alpha_min,
+                                token_alpha_max=args.token_alpha_max,
+                                token_alpha_tau=args.token_alpha_tau,
+                                token_kl_delta=args.token_kl_delta,
+                                return_sum=True,
+                            )
+                        scaled_loss = (
+                            loss_sum * window_scale
+                            if window_scale is not None
+                            else loss_sum / max(n_valid, 1)
+                        )
+                        accelerator.backward(scaled_loss)
+                        if accelerator.sync_gradients:
+                            accelerator.clip_grad_norm_(student_wrapper.parameters(), args.max_grad_norm)
+                        optimizer.step()
+                        if accelerator.sync_gradients:
+                            lr_scheduler.step()
+                        optimizer.zero_grad()
+
+                    running_loss_sum += float(loss_sum.detach().item())
+                    running_tokens += n_valid
+                    pbar.update(1)
+                    if accelerator.sync_gradients:
+                        global_step += 1
+                        if accelerator.is_main_process and global_step % args.log_steps == 0:
+                            avg_l = running_loss_sum / max(running_tokens, 1)
+                            cur_lr = lr_scheduler.get_last_lr()[0]
+                            pbar.set_postfix(loss=f"{avg_l:.4f}", lr=f"{cur_lr:.2e}")
+                            running_loss_sum = 0.0
+                            running_tokens = 0
+            pbar.close()
 
         accelerator.wait_for_everyone()
 
         # 5. Stage-boundary mechanism probes (zero extra GPU VRAM!)
-        unwrapped_student = accelerator.unwrap_model(student_model)
+        unwrapped_student = accelerator.unwrap_model(student_wrapper).model
         if accelerator.is_main_process:
             stage_metrics: dict[str, Any] = {
                 "stage": stage_t,
@@ -471,9 +539,9 @@ def main() -> None:
 
         accelerator.wait_for_everyone()
 
-        # 6. Snapshot updated student weights on CPU and refresh ref_model for next stage
+        # 6. Snapshot updated student weights on CPU in full student_dtype and refresh ref_model for next stage
         current_student_cpu_state = {
-            k: v.detach().cpu().to(model_dtype).clone() for k, v in unwrapped_student.state_dict().items()
+            k: v.detach().cpu().to(student_dtype).clone() for k, v in unwrapped_student.state_dict().items()
         }
         if args.mode == "anchored":
             ref_model.load_state_dict(current_student_cpu_state, strict=True)
@@ -488,7 +556,7 @@ def main() -> None:
             accelerator.print(f"[Done] Saved final model to {final_dir}")
 
         # Cleanly release stage student + optimizer states before next stage
-        del student_model, unwrapped_student, optimizer, lr_scheduler
+        del student_wrapper, student_model, unwrapped_student, optimizer, lr_scheduler
         accelerator.free_memory()
         gc.collect()
         torch.cuda.empty_cache()

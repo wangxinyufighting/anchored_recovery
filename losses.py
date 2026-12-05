@@ -143,10 +143,16 @@ def _chunk_divergence_step(
     token_kl_delta: float = 0.10,
 ) -> torch.Tensor:
     """Exact full-vocabulary Forward KL / Reverse KL / Generalized JSD for one token chunk."""
+    if not torch.is_autocast_enabled() and s_h.dtype != s_weight.dtype:
+        s_h = s_h.to(s_weight.dtype)
     z_s = F.linear(s_h, s_weight, s_bias).float() / temperature
     log_p = F.log_softmax(z_s, dim=-1)
 
     with torch.no_grad():
+        if not torch.is_autocast_enabled() and ref_h.dtype != ref_weight.dtype:
+            ref_h = ref_h.to(ref_weight.dtype)
+        if not torch.is_autocast_enabled() and sft_h.dtype != sft_weight.dtype:
+            sft_h = sft_h.to(sft_weight.dtype)
         z_ref = F.linear(ref_h, ref_weight, ref_bias).float() / temperature
         z_sft = F.linear(sft_h, sft_weight, sft_bias).float() / temperature
         alpha_eff: float | torch.Tensor = (
@@ -187,6 +193,130 @@ def _chunk_divergence_step(
     return div
 
 
+@torch.no_grad()
+def extract_frozen_hidden_states(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Runs a frozen CausalLM backbone once and returns only valid response hidden states + lm_head params."""
+    backbone, head = unwrap_backbone_and_head(model)
+    out = backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    valid_h = out.last_hidden_state[:, :-1][valid_mask].contiguous()
+    del out
+    return valid_h, head.weight, getattr(head, "bias", None)
+
+
+class AnchoredStudentWrapper(nn.Module):
+    """
+    Thin nn.Module wrapper around a CausalLM student so that ALL student forward passes
+    (backbone + chunked exact full-vocabulary lm_head KL/JSD) execute INSIDE DDP / DeepSpeed
+    `forward()`. This preserves distributed gradient synchronization, `no_sync()` accumulation,
+    and zero-truncation chunked logit memory efficiency simultaneously.
+    """
+
+    def __init__(self, model: nn.Module):
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        valid_mask: torch.Tensor,
+        valid_targets: torch.Tensor,
+        valid_ref_h: torch.Tensor,
+        ref_weight: torch.Tensor,
+        ref_bias: torch.Tensor | None,
+        valid_sft_h: torch.Tensor,
+        sft_weight: torch.Tensor,
+        sft_bias: torch.Tensor | None,
+        alpha: float,
+        beta: float = 0.0,
+        temperature: float = 1.0,
+        interp_space: str = "logit",
+        logit_chunk_size: int = 512,
+        token_alpha_mode: str = "fixed",
+        token_alpha_min: float = 0.05,
+        token_alpha_max: float = 0.90,
+        token_alpha_tau: float = 0.15,
+        token_kl_delta: float = 0.10,
+        return_sum: bool = False,
+    ) -> torch.Tensor:
+        s_backbone, s_head = unwrap_backbone_and_head(self.model)
+        s_out = s_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        valid_s_h = s_out.last_hidden_state[:, :-1][valid_mask]
+        del s_out
+
+        s_w, s_b = s_head.weight, getattr(s_head, "bias", None)
+        n_valid = valid_s_h.size(0)
+        if n_valid == 0:
+            return valid_s_h.sum() * 0.0 + s_w.sum() * 0.0
+
+        total_div = torch.zeros((), device=valid_s_h.device, dtype=torch.float32)
+        eff_temp = temperature if temperature > 0.0 else 1.0
+
+        for c_start in range(0, n_valid, logit_chunk_size):
+            c_end = min(c_start + logit_chunk_size, n_valid)
+            s_h_c = valid_s_h[c_start:c_end]
+            r_h_c = valid_ref_h[c_start:c_end]
+            t_h_c = valid_sft_h[c_start:c_end]
+            y_c = valid_targets[c_start:c_end]
+
+            if valid_s_h.requires_grad:
+                chunk_div = checkpoint(
+                    _chunk_divergence_step,
+                    s_h_c,
+                    s_w,
+                    s_b,
+                    r_h_c,
+                    ref_weight,
+                    ref_bias,
+                    t_h_c,
+                    sft_weight,
+                    sft_bias,
+                    y_c,
+                    alpha,
+                    beta,
+                    eff_temp,
+                    interp_space,
+                    token_alpha_mode,
+                    token_alpha_min,
+                    token_alpha_max,
+                    token_alpha_tau,
+                    token_kl_delta,
+                    use_reentrant=False,
+                )
+            else:
+                chunk_div = _chunk_divergence_step(
+                    s_h_c,
+                    s_w,
+                    s_b,
+                    r_h_c,
+                    ref_weight,
+                    ref_bias,
+                    t_h_c,
+                    sft_weight,
+                    sft_bias,
+                    y_c,
+                    alpha,
+                    beta,
+                    eff_temp,
+                    interp_space,
+                    token_alpha_mode,
+                    token_alpha_min,
+                    token_alpha_max,
+                    token_alpha_tau,
+                    token_kl_delta,
+                )
+            total_div = total_div + chunk_div
+
+        if return_sum:
+            return total_div
+        return total_div / n_valid
+
+
 def compute_exact_anchored_loss(
     student_model: nn.Module,
     ref_model: nn.Module,
@@ -204,102 +334,50 @@ def compute_exact_anchored_loss(
     token_alpha_max: float = 0.90,
     token_alpha_tau: float = 0.15,
     token_kl_delta: float = 0.10,
+    return_sum: bool = False,
 ) -> tuple[torch.Tensor, int]:
     """
     Lossless, memory-efficient Anchored Learning loss:
-    1. Runs backbones only (never projects prompt or padding tokens through lm_head).
-    2. Computes exact full-vocabulary KL/JSD in token chunks with activation checkpointing,
+    1. Runs frozen ref & SFT backbones sequentially under no_grad (halves peak activation VRAM).
+    2. Invokes `student_model(...)` directly through DDP / DeepSpeed `forward()` when wrapped
+       with `AnchoredStudentWrapper`, preserving exact multi-GPU gradient sync and `no_sync()`.
+    3. Computes exact full-vocabulary KL/JSD in token chunks with activation checkpointing,
        keeping peak logit memory under ~300MB with ZERO Top-K truncation error.
-    3. Optionally adapts alpha_t(h) per token via JSD, entropy gain, or closed-form
-       likelihood attribution / KL trust-region schedules.
     """
-    s_backbone, s_head = unwrap_backbone_and_head(student_model)
-    ref_backbone, ref_head = unwrap_backbone_and_head(ref_model)
-    sft_backbone, sft_head = unwrap_backbone_and_head(sft_model)
-
     shift_labels = labels[:, 1:]
     valid_mask = shift_labels != -100  # [B, L-1]
     valid_targets = shift_labels[valid_mask]  # [N_valid]
+    n_valid = int(valid_targets.numel())
 
-    # 1. Student backbone forward (with grad)
-    s_out = s_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-    valid_s_h = s_out.last_hidden_state[:, :-1][valid_mask]  # [N_valid, D]
-    del s_out
+    # 1. Frozen reference & SFT backbones sequentially (freed before student activations)
+    valid_ref_h, r_w, r_b = extract_frozen_hidden_states(ref_model, input_ids, attention_mask, valid_mask)
+    valid_sft_h, t_w, t_b = extract_frozen_hidden_states(sft_model, input_ids, attention_mask, valid_mask)
 
-    n_valid = valid_s_h.size(0)
-    if n_valid == 0:
-        return valid_s_h.sum() * 0.0, 0
+    # 2. Student forward through DDP / DeepSpeed wrapper if wrapped, else direct wrapper call
+    unwrapped = student_model.module if hasattr(student_model, "module") else student_model
+    runner = student_model if isinstance(unwrapped, AnchoredStudentWrapper) else AnchoredStudentWrapper(student_model)
 
-    # 2. Frozen teacher & reference backbones sequentially (halves peak activation VRAM)
-    with torch.no_grad():
-        ref_out = ref_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-        valid_ref_h = ref_out.last_hidden_state[:, :-1][valid_mask].contiguous()
-        del ref_out
-
-        sft_out = sft_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-        valid_sft_h = sft_out.last_hidden_state[:, :-1][valid_mask].contiguous()
-        del sft_out
-
-    s_w, s_b = s_head.weight, getattr(s_head, "bias", None)
-    r_w, r_b = ref_head.weight, getattr(ref_head, "bias", None)
-    t_w, t_b = sft_head.weight, getattr(sft_head, "bias", None)
-
-    total_div = torch.zeros((), device=valid_s_h.device, dtype=torch.float32)
-    eff_temp = temperature if temperature > 0.0 else 1.0
-
-    for c_start in range(0, n_valid, logit_chunk_size):
-        c_end = min(c_start + logit_chunk_size, n_valid)
-        s_h_c = valid_s_h[c_start:c_end]
-        r_h_c = valid_ref_h[c_start:c_end]
-        t_h_c = valid_sft_h[c_start:c_end]
-        y_c = valid_targets[c_start:c_end]
-
-        if valid_s_h.requires_grad:
-            chunk_div = checkpoint(
-                _chunk_divergence_step,
-                s_h_c,
-                s_w,
-                s_b,
-                r_h_c,
-                r_w,
-                r_b,
-                t_h_c,
-                t_w,
-                t_b,
-                y_c,
-                alpha,
-                beta,
-                eff_temp,
-                interp_space,
-                token_alpha_mode,
-                token_alpha_min,
-                token_alpha_max,
-                token_alpha_tau,
-                token_kl_delta,
-                use_reentrant=False,
-            )
-        else:
-            chunk_div = _chunk_divergence_step(
-                s_h_c,
-                s_w,
-                s_b,
-                r_h_c,
-                r_w,
-                r_b,
-                t_h_c,
-                t_w,
-                t_b,
-                y_c,
-                alpha,
-                beta,
-                eff_temp,
-                interp_space,
-                token_alpha_mode,
-                token_alpha_min,
-                token_alpha_max,
-                token_alpha_tau,
-                token_kl_delta,
-            )
-        total_div = total_div + chunk_div
-
-    return total_div / n_valid, n_valid
+    loss = runner(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        valid_mask=valid_mask,
+        valid_targets=valid_targets,
+        valid_ref_h=valid_ref_h,
+        ref_weight=r_w,
+        ref_bias=r_b,
+        valid_sft_h=valid_sft_h,
+        sft_weight=t_w,
+        sft_bias=t_b,
+        alpha=alpha,
+        beta=beta,
+        temperature=temperature,
+        interp_space=interp_space,
+        logit_chunk_size=logit_chunk_size,
+        token_alpha_mode=token_alpha_mode,
+        token_alpha_min=token_alpha_min,
+        token_alpha_max=token_alpha_max,
+        token_alpha_tau=token_alpha_tau,
+        token_kl_delta=token_kl_delta,
+        return_sum=return_sum,
+    )
+    return loss, n_valid

@@ -95,7 +95,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="bfloat16",
         choices=["bfloat16", "float16", "float32"],
-        help="Compute AMP dtype and frozen ref/sft model dtype (default: bfloat16)",
+        help="Compute AMP dtype (float32 disables AMP for pure fp32 forward/backward)",
     )
     parser.add_argument(
         "--student_dtype",
@@ -103,6 +103,13 @@ def parse_args() -> argparse.Namespace:
         default="float32",
         choices=["float32", "bfloat16", "float16"],
         help="Trainable student master-weight dtype (default: float32 to avoid bf16 small-LR underflow)",
+    )
+    parser.add_argument(
+        "--ref_dtype",
+        type=str,
+        default="bfloat16",
+        choices=["bfloat16", "float16", "float32"],
+        help="Frozen ref/sft model dtype (default: bfloat16 to save ~12GB VRAM even under pure fp32 student training)",
     )
     parser.add_argument(
         "--group_by_length",
@@ -193,7 +200,7 @@ def main() -> None:
     set_seed(args.seed)
 
     dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
-    ref_dtype = dtype_map[args.torch_dtype]
+    ref_dtype = dtype_map[args.ref_dtype]
     student_dtype = dtype_map[args.student_dtype]
     mp_map = {"bfloat16": "bf16", "float16": "fp16", "float32": "no"}
 
@@ -249,7 +256,7 @@ def main() -> None:
             f"[Start] mode={args.mode} | stages={eff_stages} x epochs={eff_epochs} | "
             f"stage_alpha={stage_alpha:.4f} | ideal_eta={ideal_eta:.4f} | "
             f"global_bs={args.per_device_train_batch_size * args.gradient_accumulation_steps * accelerator.num_processes} | "
-            f"student_dtype={args.student_dtype} | ref_amp_dtype={args.torch_dtype} | "
+            f"student_dtype={args.student_dtype} | amp_dtype={args.torch_dtype} | ref_dtype={args.ref_dtype} | "
             f"group_by_length={args.group_by_length}"
         )
     accelerator.wait_for_everyone()

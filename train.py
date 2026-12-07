@@ -9,13 +9,19 @@ from typing import Any
 from accelerate import Accelerator
 from accelerate.utils import set_seed
 import torch
+import torch.distributed as dist
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from tqdm.auto import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
 from data import DynamicPaddingCollator, LengthGroupedDistributedSampler, PreTokenizedChatDataset
-from diagnostics import compute_parameter_drift, evaluate_domain_probe, evaluate_general_probe
+from diagnostics import (
+    compute_parameter_drift,
+    evaluate_domain_probe,
+    evaluate_general_probe,
+    solve_stage_alpha_equal_kl,
+)
 from losses import AnchoredStudentWrapper, compute_exact_anchored_loss
 
 
@@ -52,6 +58,32 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="Optional target endpoint eta in (0, 1). If > 0 in anchored mode, sets alpha = 1 - (1 - eta)^(1/T).",
     )
+    # Stage-level dynamic alpha_t (Equal-KL Continuation)
+    parser.add_argument(
+        "--stage_alpha_mode",
+        type=str,
+        default="fixed",
+        choices=["fixed", "equal_kl"],
+        help=(
+            "fixed: constant scalar alpha across stages; "
+            "equal_kl: solve stage scalar alpha_t on domain_probe so E[KL(q_alpha || p_t)] = delta_stage"
+        ),
+    )
+    parser.add_argument(
+        "--stage_kl_delta",
+        type=float,
+        default=0.0,
+        help="Target per-stage KL budget delta_stage (nats/token) for stage_alpha_mode='equal_kl'. If <= 0, auto-calibrates at Stage 0 using --stage_alpha_init.",
+    )
+    parser.add_argument(
+        "--stage_alpha_init",
+        type=float,
+        default=0.10,
+        help="Stage-0 alpha_0 used to auto-calibrate delta_stage when stage_alpha_mode='equal_kl' and stage_kl_delta <= 0",
+    )
+    parser.add_argument("--stage_alpha_min", type=float, default=0.05, help="Lower bound alpha_min for stage_alpha_mode='equal_kl'")
+    parser.add_argument("--stage_alpha_max", type=float, default=0.90, help="Upper bound alpha_max for stage_alpha_mode='equal_kl'")
+    parser.add_argument("--stage_alpha_grid_size", type=int, default=21, help="Number of grid points for single-pass Equal-KL solver")
     parser.add_argument("--interp_space", type=str, default="logit", choices=["logit", "prob"])
     parser.add_argument("--beta", type=float, default=0.0, help="0.0=Forward KL, 1.0=Reverse KL, (0,1)=Generalized JSD")
     parser.add_argument("--temperature", type=float, default=1.0, help="Distillation softmax temperature")
@@ -222,8 +254,25 @@ def main() -> None:
 
     eff_stages, eff_epochs, stage_alpha, ideal_eta = resolve_schedule(args)
 
+    use_equal_kl_stage = args.mode == "anchored" and args.stage_alpha_mode == "equal_kl"
+    if args.stage_alpha_mode == "equal_kl" and args.mode != "anchored":
+        accelerator.print(
+            f"[Warning] stage_alpha_mode='equal_kl' is only active in mode='anchored' (got mode='{args.mode}'); "
+            f"falling back to fixed stage_alpha={stage_alpha:.4f}."
+        )
+    if use_equal_kl_stage and args.token_alpha_mode != "fixed":
+        accelerator.print(
+            f"[Warning] stage_alpha_mode='equal_kl' is intended with token_alpha_mode='fixed' "
+            f"(got token_alpha_mode='{args.token_alpha_mode}')."
+        )
+
     run_ts = os.environ.get("RUN_TS", datetime.now().strftime("%Y%m%d_%H%M"))
     extra_tag = ""
+    if use_equal_kl_stage:
+        if args.stage_kl_delta > 0.0:
+            extra_tag += f"+equal_kl_d{args.stage_kl_delta:g}"
+        else:
+            extra_tag += f"+equal_kl_init{args.stage_alpha_init:g}"
     if args.token_alpha_mode in ("jsd_gate", "entropy_gain"):
         extra_tag += f"+{args.token_alpha_mode}_t{args.token_alpha_tau:g}"
     elif args.token_alpha_mode in ("kl_trust", "trust_excess"):
@@ -254,7 +303,7 @@ def main() -> None:
             )
         accelerator.print(
             f"[Start] mode={args.mode} | stages={eff_stages} x epochs={eff_epochs} | "
-            f"stage_alpha={stage_alpha:.4f} | ideal_eta={ideal_eta:.4f} | "
+            f"stage_alpha_mode={args.stage_alpha_mode} | base_alpha={stage_alpha:.4f} | ideal_eta={ideal_eta:.4f} | "
             f"global_bs={args.per_device_train_batch_size * args.gradient_accumulation_steps * accelerator.num_processes} | "
             f"student_dtype={args.student_dtype} | amp_dtype={args.torch_dtype} | ref_dtype={args.ref_dtype} | "
             f"group_by_length={args.group_by_length}"
@@ -338,8 +387,66 @@ def main() -> None:
     accelerator.wait_for_everyone()
 
     # 4. Outer continuation stage loop
+    active_stage_kl_delta: float | None = args.stage_kl_delta if args.stage_kl_delta > 0.0 else None
+    one_minus_cum_eta = 1.0
+    stage_alpha_history: list[float] = []
+
     for stage_t in range(eff_stages):
-        accelerator.print(f"\n{'=' * 72}\nStage {stage_t + 1}/{eff_stages} | mode={args.mode} | alpha={stage_alpha:.4f}\n{'=' * 72}")
+        stage_alpha_info: dict[str, Any] | None = None
+        if use_equal_kl_stage:
+            if accelerator.is_main_process:
+                stage_alpha_info = solve_stage_alpha_equal_kl(
+                    ref_model=ref_model,
+                    sft_model=sft_model,
+                    probe_loader=domain_probe_loader,
+                    device=device,
+                    target_kl_delta=active_stage_kl_delta,
+                    init_alpha=args.stage_alpha_init,
+                    alpha_min=args.stage_alpha_min,
+                    alpha_max=args.stage_alpha_max,
+                    grid_size=args.stage_alpha_grid_size,
+                    temperature=args.temperature,
+                    interp_space=args.interp_space,
+                    logit_chunk_size=args.logit_chunk_size,
+                )
+                cur_stage_alpha = float(stage_alpha_info["alpha"])
+                active_stage_kl_delta = float(stage_alpha_info["target_kl_delta"])
+            else:
+                cur_stage_alpha = 0.0
+                active_stage_kl_delta = 0.0
+            if accelerator.num_processes > 1:
+                sync_buf = torch.tensor(
+                    [cur_stage_alpha, float(active_stage_kl_delta)],
+                    device=device,
+                    dtype=torch.float64,
+                )
+                dist.broadcast(sync_buf, src=0)
+                cur_stage_alpha = float(sync_buf[0].item())
+                active_stage_kl_delta = float(sync_buf[1].item())
+        else:
+            cur_stage_alpha = stage_alpha
+
+        stage_alpha_history.append(cur_stage_alpha)
+        if args.mode == "anchored":
+            one_minus_cum_eta *= (1.0 - cur_stage_alpha)
+            cur_cum_eta = 1.0 - one_minus_cum_eta
+        else:
+            cur_cum_eta = cur_stage_alpha
+
+        accelerator.print(
+            f"\n{'=' * 72}\n"
+            f"Stage {stage_t + 1}/{eff_stages} | mode={args.mode} | stage_alpha_mode={args.stage_alpha_mode} | "
+            f"alpha_t={cur_stage_alpha:.4f} | cum_eta={cur_cum_eta:.4f}\n"
+            f"{'=' * 72}"
+        )
+        if use_equal_kl_stage and accelerator.is_main_process and stage_alpha_info is not None:
+            accelerator.print(
+                f"[Stage {stage_t} Equal-KL Solver] alpha_t={cur_stage_alpha:.4f} | "
+                f"delta_target={stage_alpha_info['target_kl_delta']:.6f} | "
+                f"delta_achieved={stage_alpha_info['achieved_kl_delta']:.6f} | "
+                f"kl_range=[{stage_alpha_info['kl_at_min']:.6f}, {stage_alpha_info['kl_at_max']:.6f}] | "
+                f"clamped={stage_alpha_info['clamped']} | probe_tokens={stage_alpha_info['probe_tokens']}"
+            )
 
         # Build fresh student model in student_dtype (default fp32 master weights) initialized from previous stage
         student_model = load_causal_lm(args.student_model_path, dtype=student_dtype, attn_impl=args.attn_implementation)
@@ -455,7 +562,7 @@ def main() -> None:
                                 input_ids=input_ids,
                                 attention_mask=attention_mask,
                                 labels=labels,
-                                alpha=stage_alpha,
+                                alpha=cur_stage_alpha,
                                 beta=args.beta,
                                 temperature=args.temperature,
                                 interp_space=args.interp_space,
@@ -501,9 +608,14 @@ def main() -> None:
             stage_metrics: dict[str, Any] = {
                 "stage": stage_t,
                 "mode": args.mode,
-                "stage_alpha": stage_alpha,
-                "cum_eta": 1.0 - (1.0 - stage_alpha) ** (stage_t + 1) if args.mode == "anchored" else stage_alpha,
+                "stage_alpha_mode": args.stage_alpha_mode,
+                "stage_alpha": cur_stage_alpha,
+                "cum_eta": cur_cum_eta,
             }
+            if stage_alpha_info is not None:
+                stage_metrics["stage_kl_delta_target"] = stage_alpha_info["target_kl_delta"]
+                stage_metrics["stage_kl_delta_achieved"] = stage_alpha_info["achieved_kl_delta"]
+                stage_metrics["stage_alpha_clamped"] = stage_alpha_info["clamped"]
             # (a) Domain probe while ref_model is still p_t
             dom_m = evaluate_domain_probe(
                 student_model=unwrapped_student,
@@ -511,7 +623,7 @@ def main() -> None:
                 sft_model=sft_model,
                 probe_loader=domain_probe_loader,
                 device=device,
-                alpha=stage_alpha,
+                alpha=cur_stage_alpha,
                 temperature=args.temperature,
                 interp_space=args.interp_space,
                 logit_chunk_size=args.logit_chunk_size,
@@ -562,6 +674,8 @@ def main() -> None:
             final_dir = os.path.join(run_dir, "final_model")
             unwrapped_student.save_pretrained(final_dir)
             tokenizer.save_pretrained(final_dir)
+            alpha_summary = ", ".join(f"Stage {i}={a:.4f}" for i, a in enumerate(stage_alpha_history))
+            accelerator.print(f"[Summary] Per-stage alpha schedule: {alpha_summary} | final_cum_eta={cur_cum_eta:.4f}")
             accelerator.print(f"[Done] Saved final model to {final_dir}")
 
         # Cleanly release stage student + optimizer states before next stage

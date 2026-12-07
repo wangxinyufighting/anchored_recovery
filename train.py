@@ -399,7 +399,9 @@ def main() -> None:
         steps_per_epoch = math.ceil(len(train_loader) / args.gradient_accumulation_steps)
         total_opt_steps = max(steps_per_epoch * eff_epochs, 1)
         warmup_steps = int(total_opt_steps * args.warmup_ratio)
-        base_optimizer = getattr(optimizer, "optimizer", optimizer)
+        base_optimizer = optimizer
+        while not isinstance(base_optimizer, torch.optim.Optimizer) and hasattr(base_optimizer, "optimizer"):
+            base_optimizer = base_optimizer.optimizer
         lr_scheduler = get_cosine_schedule_with_warmup(
             base_optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_opt_steps
         )

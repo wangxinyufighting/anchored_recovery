@@ -500,9 +500,19 @@ def main() -> None:
             use_8bit_adam=args.use_8bit_adam,
             use_ds_cpu_adam=use_ds_cpu_adam,
         )
+        # Temporarily offload frozen ref/sft models to CPU during DeepSpeed/DDP init so
+        # Stage1And2ZeroOptimizer's temporary flattened_buffer allocation has full GPU headroom.
+        ref_model.to("cpu")
+        sft_model.to("cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         # Prepare student_wrapper + optimizer first, then attach lr_scheduler to the underlying optimizer
         # and step it explicitly on sync_gradients (works for both plain DDP and DeepSpeed without double-stepping).
         student_wrapper, optimizer = accelerator.prepare(student_wrapper, optimizer)
+
+        ref_model.to(device)
+        sft_model.to(device)
         steps_per_epoch = math.ceil(len(train_loader) / args.gradient_accumulation_steps)
         total_opt_steps = max(steps_per_epoch * eff_epochs, 1)
         warmup_steps = int(total_opt_steps * args.warmup_ratio)
@@ -589,6 +599,8 @@ def main() -> None:
 
                     running_loss_sum += float(loss_sum.detach().item())
                     running_tokens += n_valid
+                    # Drop autograd graph (AccumulateGrad -> student params) immediately after step
+                    del loss_sum, scaled_loss, input_ids, attention_mask, labels
                     pbar.update(1)
                     if accelerator.sync_gradients:
                         global_step += 1
@@ -680,15 +692,26 @@ def main() -> None:
 
         # Cleanly release stage student + DeepSpeed engine + optimizer states before next stage
         accelerator.wait_for_everyone()
-        if hasattr(student_wrapper, "destroy"):
+        ds_wrapped = getattr(accelerator, "deepspeed_engine_wrapped", None)
+        if ds_wrapped is not None and hasattr(ds_wrapped, "engine") and hasattr(ds_wrapped.engine, "destroy"):
+            ds_wrapped.engine.destroy()
+        elif hasattr(student_wrapper, "destroy"):
             student_wrapper.destroy()
         if hasattr(accelerator, "deepspeed_engine_wrapped"):
             accelerator.deepspeed_engine_wrapped = None
-        del student_wrapper, student_model, unwrapped_student, optimizer, base_optimizer, lr_scheduler
+        # Explicitly release GPU storage backing student parameters (already snapshotted to CPU)
+        for p in unwrapped_student.parameters():
+            p.grad = None
+            p.data = torch.empty(0, dtype=p.dtype)
+        for b in unwrapped_student.buffers():
+            b.data = torch.empty(0, dtype=b.dtype)
+        del ds_wrapped, student_wrapper, student_model, unwrapped_student, optimizer, base_optimizer, lr_scheduler
         del train_loader, sampler
+        loader_iter = pbar = window = batch = total_window_tokens = window_scale = None
         accelerator.free_memory()
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if accelerator.is_main_process and torch.cuda.is_available():
             alloc_gb = torch.cuda.memory_allocated(device) / (1024 ** 3)
             resv_gb = torch.cuda.memory_reserved(device) / (1024 ** 3)

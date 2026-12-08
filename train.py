@@ -678,11 +678,21 @@ def main() -> None:
             accelerator.print(f"[Summary] Per-stage alpha schedule: {alpha_summary} | final_cum_eta={cur_cum_eta:.4f}")
             accelerator.print(f"[Done] Saved final model to {final_dir}")
 
-        # Cleanly release stage student + optimizer states before next stage
-        del student_wrapper, student_model, unwrapped_student, optimizer, lr_scheduler
+        # Cleanly release stage student + DeepSpeed engine + optimizer states before next stage
+        accelerator.wait_for_everyone()
+        if hasattr(student_wrapper, "destroy"):
+            student_wrapper.destroy()
+        if hasattr(accelerator, "deepspeed_engine_wrapped"):
+            accelerator.deepspeed_engine_wrapped = None
+        del student_wrapper, student_model, unwrapped_student, optimizer, base_optimizer, lr_scheduler
+        del train_loader, sampler
         accelerator.free_memory()
         gc.collect()
         torch.cuda.empty_cache()
+        if accelerator.is_main_process and torch.cuda.is_available():
+            alloc_gb = torch.cuda.memory_allocated(device) / (1024 ** 3)
+            resv_gb = torch.cuda.memory_reserved(device) / (1024 ** 3)
+            accelerator.print(f"[Stage {stage_t} Cleanup] GPU memory allocated={alloc_gb:.2f} GiB | reserved={resv_gb:.2f} GiB")
 
 
 if __name__ == "__main__":

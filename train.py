@@ -63,10 +63,11 @@ def parse_args() -> argparse.Namespace:
         "--stage_alpha_mode",
         type=str,
         default="fixed",
-        choices=["fixed", "equal_kl"],
+        choices=["fixed", "equal_kl", "cosine_decay"],
         help=(
             "fixed: constant scalar alpha across stages; "
-            "equal_kl: solve stage scalar alpha_t on domain_probe so E[KL(q_alpha || p_t)] = delta_stage"
+            "equal_kl: solve stage scalar alpha_t on domain_probe so E[KL(q_alpha || p_t)] = delta_stage; "
+            "cosine_decay: cosine decay from stage_alpha_max down to stage_alpha_min across stages"
         ),
     )
     parser.add_argument(
@@ -255,14 +256,15 @@ def main() -> None:
     eff_stages, eff_epochs, stage_alpha, ideal_eta = resolve_schedule(args)
 
     use_equal_kl_stage = args.mode == "anchored" and args.stage_alpha_mode == "equal_kl"
-    if args.stage_alpha_mode == "equal_kl" and args.mode != "anchored":
+    use_cosine_decay_stage = args.mode == "anchored" and args.stage_alpha_mode == "cosine_decay"
+    if args.stage_alpha_mode != "fixed" and args.mode != "anchored":
         accelerator.print(
-            f"[Warning] stage_alpha_mode='equal_kl' is only active in mode='anchored' (got mode='{args.mode}'); "
+            f"[Warning] stage_alpha_mode='{args.stage_alpha_mode}' is only active in mode='anchored' (got mode='{args.mode}'); "
             f"falling back to fixed stage_alpha={stage_alpha:.4f}."
         )
-    if use_equal_kl_stage and args.token_alpha_mode != "fixed":
+    if (use_equal_kl_stage or use_cosine_decay_stage) and args.token_alpha_mode != "fixed":
         accelerator.print(
-            f"[Warning] stage_alpha_mode='equal_kl' is intended with token_alpha_mode='fixed' "
+            f"[Warning] stage_alpha_mode='{args.stage_alpha_mode}' is intended with token_alpha_mode='fixed' "
             f"(got token_alpha_mode='{args.token_alpha_mode}')."
         )
 
@@ -273,6 +275,8 @@ def main() -> None:
             extra_tag += f"+equal_kl_d{args.stage_kl_delta:g}"
         else:
             extra_tag += f"+equal_kl_init{args.stage_alpha_init:g}"
+    elif use_cosine_decay_stage:
+        extra_tag += f"+cosine_{args.stage_alpha_max:g}_to_{args.stage_alpha_min:g}"
     if args.token_alpha_mode in ("jsd_gate", "entropy_gain"):
         extra_tag += f"+{args.token_alpha_mode}_t{args.token_alpha_tau:g}"
     elif args.token_alpha_mode in ("kl_trust", "trust_excess"):
@@ -423,6 +427,15 @@ def main() -> None:
                 dist.broadcast(sync_buf, src=0)
                 cur_stage_alpha = float(sync_buf[0].item())
                 active_stage_kl_delta = float(sync_buf[1].item())
+        elif use_cosine_decay_stage:
+            if eff_stages <= 1:
+                cur_stage_alpha = float(args.stage_alpha_max)
+            else:
+                progress = stage_t / float(eff_stages - 1)
+                cur_stage_alpha = float(
+                    args.stage_alpha_min
+                    + 0.5 * (args.stage_alpha_max - args.stage_alpha_min) * (1.0 + math.cos(math.pi * progress))
+                )
         else:
             cur_stage_alpha = stage_alpha
 

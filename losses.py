@@ -121,6 +121,35 @@ def _compute_anchor_log_probs(
         raise ValueError(f"Unknown interp_space: {interp_space}")
 
 
+def compute_token_divergence_beta(
+    log_p: torch.Tensor,
+    log_q: torch.Tensor,
+    beta: float = 0.0,
+    clamp_min: bool = True,
+) -> torch.Tensor:
+    """
+    Returns exact per-token D_beta(q || p) of shape [N_chunk] in float32:
+    - beta == 0.0: Forward KL(q || p)
+    - beta == 1.0: Reverse KL(p || q)
+    - 0 < beta < 1: Generalized JSD_beta(q || p)
+    Set `clamp_min=False` in differentiable training paths to preserve exact gradients.
+    """
+    if beta == 0.0:
+        div_tok = F.kl_div(log_p, log_q, reduction="none", log_target=True).sum(dim=-1)
+    elif beta == 1.0:
+        div_tok = F.kl_div(log_q, log_p, reduction="none", log_target=True).sum(dim=-1)
+    else:
+        b_t = torch.tensor(beta, device=log_p.device, dtype=torch.float32)
+        log_m = torch.logsumexp(
+            torch.stack([log_p + torch.log(1.0 - b_t), log_q + torch.log(b_t)], dim=0),
+            dim=0,
+        )
+        kl_q = F.kl_div(log_m, log_q, reduction="none", log_target=True).sum(dim=-1)
+        kl_p = F.kl_div(log_m, log_p, reduction="none", log_target=True).sum(dim=-1)
+        div_tok = beta * kl_q + (1.0 - beta) * kl_p
+    return div_tok.clamp(min=0.0) if clamp_min else div_tok
+
+
 def _chunk_divergence_step(
     s_h: torch.Tensor,
     s_weight: torch.Tensor,
@@ -173,24 +202,7 @@ def _chunk_divergence_step(
         log_q = _compute_anchor_log_probs(z_ref, z_sft, alpha=alpha_eff, interp_space=interp_space)
         del z_ref, z_sft
 
-    if beta == 0.0:
-        # Forward KL(q || p)
-        div = F.kl_div(log_p, log_q, reduction="sum", log_target=True)
-    elif beta == 1.0:
-        # Reverse KL(p || q)
-        div = F.kl_div(log_q, log_p, reduction="sum", log_target=True)
-    else:
-        # Generalized JSD_beta(q || p)
-        b_t = torch.tensor(beta, device=log_p.device, dtype=torch.float32)
-        log_m = torch.logsumexp(
-            torch.stack([log_p + torch.log(1.0 - b_t), log_q + torch.log(b_t)], dim=0),
-            dim=0,
-        )
-        kl_q = F.kl_div(log_m, log_q, reduction="sum", log_target=True)
-        kl_p = F.kl_div(log_m, log_p, reduction="sum", log_target=True)
-        div = beta * kl_q + (1.0 - beta) * kl_p
-
-    return div
+    return compute_token_divergence_beta(log_p, log_q, beta=beta, clamp_min=False).sum()
 
 
 @torch.no_grad()

@@ -6,7 +6,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from losses import _compute_anchor_log_probs, compute_token_alpha, unwrap_backbone_and_head
+from losses import (
+    _compute_anchor_log_probs,
+    compute_token_alpha,
+    compute_token_divergence_beta,
+    unwrap_backbone_and_head,
+)
 
 
 @torch.no_grad()
@@ -62,6 +67,7 @@ def evaluate_domain_probe(
     probe_loader: DataLoader,
     device: torch.device,
     alpha: float,
+    beta: float = 0.0,
     temperature: float = 1.0,
     interp_space: str = "logit",
     logit_chunk_size: int = 512,
@@ -78,6 +84,7 @@ def evaluate_domain_probe(
     - D_next:  E[ KL(p_{t+1} || p_sft) ]    (remaining KL distance to SFT endpoint)
     - nll_dom: E[ -log p_{t+1}(y | h) ]     (target-domain token NLL)
     - mean_alpha_t: E[ alpha_t(h) ]         (effective mean token anchor weight)
+    - domain_step_div_beta: E[ D_beta(p_{t+1} || p_t) ] (realized stage divergence step)
     """
     student_model.eval()
     ref_model.eval()
@@ -93,6 +100,7 @@ def evaluate_domain_probe(
     sum_d_sft = 0.0
     sum_nll = 0.0
     sum_alpha = 0.0
+    sum_step_div = 0.0
     total_tokens = 0
 
     for batch in probe_loader:
@@ -142,6 +150,10 @@ def evaluate_domain_probe(
             sum_d_sft += float(F.kl_div(log_p_t, log_p_s, reduction="sum", log_target=True).item())
             sum_nll += float(F.nll_loss(log_p_s, y_c, reduction="sum").item())
             sum_alpha += float(alpha_tok.sum().item())
+            # NOTE on argument order: compute_token_divergence_beta(log_p, log_q, beta) computes D_beta(q || p).
+            # Training minimizes D_beta(q_alpha || p_t), so realized step D_beta(p_{t+1} || p_t) passes
+            # log_p=log_p_r (p_t) and log_q=log_p_s (p_{t+1}).
+            sum_step_div += float(compute_token_divergence_beta(log_p=log_p_r, log_q=log_p_s, beta=beta).sum().item())
 
         total_tokens += n_valid
 
@@ -152,6 +164,7 @@ def evaluate_domain_probe(
         "domain_D_kl_p_to_sft": sum_d_sft / denom,
         "domain_nll": sum_nll / denom,
         "domain_mean_alpha_t": sum_alpha / denom,
+        "domain_step_div_beta": sum_step_div / denom,
         "domain_probe_tokens": total_tokens,
     }
 
@@ -371,5 +384,728 @@ def solve_stage_alpha_equal_kl(
         "kl_at_min": float(kl_at_min),
         "kl_at_max": float(kl_at_max),
         "clamped": "none",
+        "probe_tokens": total_tokens,
+    }
+
+
+def _token_divergence(log_p: torch.Tensor, log_q: torch.Tensor, beta: float = 0.0) -> torch.Tensor:
+    """Computes exact per-token divergence D_beta(q || p) matching losses.py."""
+    if beta == 0.0:
+        return F.kl_div(log_p, log_q, reduction="none", log_target=True).sum(dim=-1).clamp(min=0.0)
+    if beta == 1.0:
+        return F.kl_div(log_q, log_p, reduction="none", log_target=True).sum(dim=-1).clamp(min=0.0)
+    b_t = torch.tensor(beta, device=log_p.device, dtype=torch.float32)
+    log_m = torch.logsumexp(
+        torch.stack([log_p + torch.log(1.0 - b_t), log_q + torch.log(b_t)], dim=0),
+        dim=0,
+    )
+    kl_q = F.kl_div(log_m, log_q, reduction="none", log_target=True).sum(dim=-1)
+    kl_p = F.kl_div(log_m, log_p, reduction="none", log_target=True).sum(dim=-1)
+    return (beta * kl_q + (1.0 - beta) * kl_p).clamp(min=0.0)
+
+
+def _psi_damp(d: torch.Tensor, tau_cap: float) -> torch.Tensor:
+    """Strictly monotone, logarithmically bounded tail-outlier damping: psi(d) = tau * log(1 + d / tau)."""
+    tau = max(float(tau_cap), 1e-6)
+    return tau * torch.log1p(d.clamp(min=0.0) / tau)
+
+
+@torch.no_grad()
+def calibrate_thermo_equal_kl(
+    ref_model: nn.Module,
+    sft_model: nn.Module,
+    probe_loader: DataLoader,
+    device: torch.device,
+    target_eta: float = 0.90,
+    tail_quantile: float = 0.95,
+    temperature: float = 1.0,
+    interp_space: str = "logit",
+    logit_chunk_size: int = 512,
+) -> dict[str, Any]:
+    """
+    Stage-0 one-time calibration for Closed-Loop Thermodynamic Equal-KL Continuation (`thermo_equal_kl`).
+    In a single pass over `probe_loader` at p_0 = p_base:
+    1. Computes per-token KL(p_0 || p_sft) and sets tau_cap = Q_{tail_quantile} (default P95).
+    2. Evaluates q_{eta*}(p_0, p_sft) and sets the target endpoint level-set:
+           D_target = E[ psi(KL(q_{eta*}(p_0, p_sft) || p_sft)) ].
+    """
+    ref_model.eval()
+    sft_model.eval()
+
+    eta_star = min(max(float(target_eta), 1e-4), 1.0 - 1e-4)
+    q_prob = min(max(float(tail_quantile), 0.50), 0.999)
+
+    r_backbone, r_head = unwrap_backbone_and_head(ref_model)
+    t_backbone, t_head = unwrap_backbone_and_head(sft_model)
+
+    eff_temp = temperature if temperature > 0.0 else 1.0
+    kl_p0_chunks: list[torch.Tensor] = []
+    kl_qeta_chunks: list[torch.Tensor] = []
+    total_tokens = 0
+
+    for batch in probe_loader:
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
+
+        shift_labels = labels[:, 1:]
+        valid_mask = shift_labels != -100
+        n_valid = int(valid_mask.sum().item())
+        if n_valid == 0:
+            continue
+
+        r_h = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+        t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+
+        for c_start in range(0, n_valid, logit_chunk_size):
+            c_end = min(c_start + logit_chunk_size, n_valid)
+            z_r = r_head(r_h[c_start:c_end]).float() / eff_temp
+            z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
+            log_p0 = F.log_softmax(z_r, dim=-1)
+            log_psft = F.log_softmax(z_t, dim=-1)
+            log_q_eta = _compute_anchor_log_probs(z_r, z_t, alpha=eta_star, interp_space=interp_space)
+
+            kl_p0_sft = F.kl_div(log_psft, log_p0, reduction="none", log_target=True).sum(dim=-1).clamp(min=0.0)
+            kl_qeta_sft = F.kl_div(log_psft, log_q_eta, reduction="none", log_target=True).sum(dim=-1).clamp(min=0.0)
+
+            kl_p0_chunks.append(kl_p0_sft.cpu())
+            kl_qeta_chunks.append(kl_qeta_sft.cpu())
+
+        total_tokens += n_valid
+
+    if not kl_p0_chunks:
+        return {
+            "tau_cap": 1.0,
+            "d_init": 0.0,
+            "d_target": 0.0,
+            "target_eta": eta_star,
+            "tail_quantile": q_prob,
+            "probe_tokens": 0,
+        }
+
+    all_kl_p0 = torch.cat(kl_p0_chunks, dim=0)
+    all_kl_qeta = torch.cat(kl_qeta_chunks, dim=0)
+
+    tau_cap = max(float(torch.quantile(all_kl_p0, q_prob).item()), 1e-4)
+    d_init = float(_psi_damp(all_kl_p0, tau_cap).mean().item())
+    d_target = float(_psi_damp(all_kl_qeta, tau_cap).mean().item())
+
+    return {
+        "tau_cap": tau_cap,
+        "d_init": d_init,
+        "d_target": d_target,
+        "target_eta": eta_star,
+        "tail_quantile": q_prob,
+        "probe_tokens": total_tokens,
+    }
+
+
+@torch.no_grad()
+def solve_stage_alpha_thermo_equal_kl(
+    ref_model: nn.Module,
+    sft_model: nn.Module,
+    probe_loader: DataLoader,
+    device: torch.device,
+    remaining_stages: int,
+    tau_cap: float,
+    d_target: float,
+    base_arc_step: float | None = None,
+    debt_cap: float = 1.5,
+    alpha_min: float = 0.02,
+    alpha_max: float = 0.95,
+    grid_size: int = 21,
+    beta: float = 0.0,
+    temperature: float = 1.0,
+    interp_space: str = "logit",
+    logit_chunk_size: int = 512,
+) -> dict[str, Any]:
+    """
+    Closed-Loop Thermodynamic Equal-KL Continuation (`thermo_equal_kl`) stage solver.
+    In a single pass over `probe_loader` from the actual current student p_t:
+    1. Evaluates damped remaining distance D_t(a_k) = E[psi(KL(q_{a_k} || p_sft))] on a grid 0 = a_0 < ... < a_G = 1.
+    2. Accumulates incremental Fisher-Rao arc-length:
+           L_t(a_k) = sum_{j=1}^k sqrt(2 * E[psi(D_beta(q_{a_j} || q_{a_{j-1}}))]).
+    3. Checks early completion (D_t(0) <= D_target).
+    4. Solves endpoint a_end via D_t(a_end) = D_target and remaining arc-length L_rem = L_t(a_end).
+    5. Sets target step Delta L_step = min(L_rem / R_t, debt_cap * Delta L_0) and inverts L_t(alpha_t) = Delta L_step.
+    """
+    ref_model.eval()
+    sft_model.eval()
+
+    a_min = max(float(alpha_min), 1e-4)
+    a_max = min(max(float(alpha_max), a_min), 1.0)
+    r_stages = max(int(remaining_stages), 1)
+
+    n_total = max(int(grid_size), 7)
+    n_log = max(n_total // 2, 3)
+    n_lin = max(n_total - n_log, 3)
+    lo_pos = min(max(a_min * 0.5, 1e-3), 0.05)
+    log_lo, log_hi = math.log(lo_pos), math.log(1.0)
+    log_pts = [math.exp(log_lo + (log_hi - log_lo) * i / (n_log - 1)) for i in range(n_log)]
+    lin_pts = [i / (n_lin - 1) for i in range(n_lin)]
+    alpha_grid = sorted(set([0.0, 1.0] + [round(min(max(x, 0.0), 1.0), 6) for x in log_pts + lin_pts]))
+
+    r_backbone, r_head = unwrap_backbone_and_head(ref_model)
+    t_backbone, t_head = unwrap_backbone_and_head(sft_model)
+
+    eff_temp = temperature if temperature > 0.0 else 1.0
+    d_sft_sums = [0.0 for _ in alpha_grid]
+    step_div_sums = [0.0 for _ in range(len(alpha_grid) - 1)]
+    total_tokens = 0
+
+    for batch in probe_loader:
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
+
+        shift_labels = labels[:, 1:]
+        valid_mask = shift_labels != -100
+        n_valid = int(valid_mask.sum().item())
+        if n_valid == 0:
+            continue
+
+        r_h = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+        t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+
+        for c_start in range(0, n_valid, logit_chunk_size):
+            c_end = min(c_start + logit_chunk_size, n_valid)
+            z_r = r_head(r_h[c_start:c_end]).float() / eff_temp
+            z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
+            log_p_sft = F.log_softmax(z_t, dim=-1)
+
+            prev_log_q: torch.Tensor | None = None
+            for idx, a in enumerate(alpha_grid):
+                log_q = _compute_anchor_log_probs(z_r, z_t, alpha=a, interp_space=interp_space)
+                if a < 1.0:
+                    kl_to_sft = F.kl_div(log_p_sft, log_q, reduction="none", log_target=True).sum(dim=-1).clamp(min=0.0)
+                    d_sft_sums[idx] += float(_psi_damp(kl_to_sft, tau_cap).sum().item())
+                if prev_log_q is not None:
+                    inc_div = _token_divergence(prev_log_q, log_q, beta=beta)
+                    step_div_sums[idx - 1] += float(_psi_damp(inc_div, tau_cap).sum().item())
+                prev_log_q = log_q
+
+        total_tokens += n_valid
+
+    denom = max(total_tokens, 1)
+    d_grid = [max(s / denom, 0.0) for s in d_sft_sums]
+    d_grid[-1] = 0.0  # exact at a = 1.0 (q_1 = p_sft)
+
+    arc_grid = [0.0]
+    for s in step_div_sums:
+        arc_grid.append(arc_grid[-1] + math.sqrt(2.0 * max(s / denom, 0.0)))
+
+    d_current = d_grid[0]
+    arc_total_to_sft = arc_grid[-1]
+
+    # Early completion check: current student already reached target level-set
+    if d_current <= float(d_target):
+        return {
+            "early_stop": True,
+            "alpha": 0.0,
+            "raw_alpha": 0.0,
+            "a_end": 0.0,
+            "d_current": float(d_current),
+            "d_target": float(d_target),
+            "arc_rem": 0.0,
+            "arc_total_to_sft": float(arc_total_to_sft),
+            "arc_step_raw": 0.0,
+            "arc_step_target": 0.0,
+            "arc_step_achieved": 0.0,
+            "base_arc_step": float(base_arc_step or 0.0),
+            "debt_capped": False,
+            "clamped": "early_stop",
+            "probe_tokens": total_tokens,
+        }
+
+    # Solve endpoint a_end where D_t(a_end) = d_target (d_grid decreases from d_grid[0] to 0)
+    a_end = 1.0
+    arc_rem = arc_total_to_sft
+    for k in range(len(alpha_grid) - 1):
+        if d_grid[k] >= d_target >= d_grid[k + 1]:
+            w = (d_grid[k] - d_target) / max(d_grid[k] - d_grid[k + 1], 1e-12)
+            w = min(max(w, 0.0), 1.0)
+            a_end = float(alpha_grid[k] + w * (alpha_grid[k + 1] - alpha_grid[k]))
+            arc_rem = float(arc_grid[k] + w * (arc_grid[k + 1] - arc_grid[k]))
+            break
+
+    # Equal arc-length target step with debt cap kappa
+    arc_step_raw = arc_rem / float(r_stages)
+    if base_arc_step is None or float(base_arc_step) <= 0.0:
+        cur_base_arc = arc_step_raw
+        arc_step_target = arc_step_raw
+        debt_capped = False
+    else:
+        cur_base_arc = float(base_arc_step)
+        cap_val = max(float(debt_cap), 1.0) * cur_base_arc
+        debt_capped = arc_step_raw > cap_val
+        arc_step_target = min(arc_step_raw, cap_val)
+
+    # Invert L_t(alpha_t) = arc_step_target on monotone arc_grid
+    raw_alpha = a_end
+    if arc_step_target <= 0.0:
+        raw_alpha = 0.0
+    elif arc_step_target >= arc_total_to_sft:
+        raw_alpha = 1.0
+    else:
+        for k in range(len(alpha_grid) - 1):
+            if arc_grid[k] <= arc_step_target <= arc_grid[k + 1]:
+                w = (arc_step_target - arc_grid[k]) / max(arc_grid[k + 1] - arc_grid[k], 1e-12)
+                w = min(max(w, 0.0), 1.0)
+                raw_alpha = float(alpha_grid[k] + w * (alpha_grid[k + 1] - alpha_grid[k]))
+                break
+
+    # Clamp alpha to [a_min, a_max]
+    if raw_alpha < a_min:
+        solved_alpha = a_min
+        clamped = "min"
+    elif raw_alpha > a_max:
+        solved_alpha = a_max
+        clamped = "max"
+    else:
+        solved_alpha = raw_alpha
+        clamped = "none"
+
+    # Evaluate achieved arc-length at final solved_alpha
+    arc_step_achieved = arc_step_target
+    for k in range(len(alpha_grid) - 1):
+        if alpha_grid[k] <= solved_alpha <= alpha_grid[k + 1]:
+            w = (solved_alpha - alpha_grid[k]) / max(alpha_grid[k + 1] - alpha_grid[k], 1e-12)
+            arc_step_achieved = float(arc_grid[k] + w * (arc_grid[k + 1] - arc_grid[k]))
+            break
+
+    return {
+        "early_stop": False,
+        "alpha": float(solved_alpha),
+        "raw_alpha": float(raw_alpha),
+        "a_end": float(a_end),
+        "d_current": float(d_current),
+        "d_target": float(d_target),
+        "arc_rem": float(arc_rem),
+        "arc_total_to_sft": float(arc_total_to_sft),
+        "arc_step_raw": float(arc_step_raw),
+        "arc_step_target": float(arc_step_target),
+        "arc_step_achieved": float(arc_step_achieved),
+        "base_arc_step": float(cur_base_arc),
+        "debt_capped": bool(debt_capped),
+        "clamped": clamped,
+        "probe_tokens": total_tokens,
+    }
+
+
+def _lin_interp(x: float, xs: list[float], ys: list[float]) -> float:
+    """Piecewise linear interpolation on non-decreasing `xs` with endpoint clamping."""
+    if not xs:
+        return 0.0
+    if x <= xs[0]:
+        return float(ys[0])
+    if x >= xs[-1]:
+        return float(ys[-1])
+    for k in range(len(xs) - 1):
+        if xs[k] <= x <= xs[k + 1]:
+            span = xs[k + 1] - xs[k]
+            if span <= 1e-12:
+                return float(ys[k + 1])
+            w = (x - xs[k]) / span
+            w = min(max(w, 0.0), 1.0)
+            return float(ys[k] + w * (ys[k + 1] - ys[k]))
+    return float(ys[-1])
+
+
+@torch.no_grad()
+def filter_ood_self_anchor_samples(
+    base_model: nn.Module,
+    sft_model: nn.Module,
+    raw_samples: list[dict[str, Any]],
+    collator: Any,
+    device: torch.device,
+    trim_ratio: float = 0.10,
+    batch_size: int = 4,
+    temperature: float = 1.0,
+    logit_chunk_size: int = 512,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """
+    Stage-0 OOD inlier locking for TMSC self-anchor probe:
+    Evaluates per-sequence mean forward KL(p_base || p_sft) across `raw_samples`,
+    permanently drops the top `trim_ratio` most SFT-divergent sequences (accidental
+    target-domain collisions), and returns the locked probe set + exact token-weighted
+    teacher drift C_gen^sft.
+    """
+    if not raw_samples:
+        return [], {
+            "sft_self_anchor_kl": 0.0,
+            "self_anchor_kept_seqs": 0,
+            "self_anchor_tokens": 0,
+            "self_anchor_trim_cutoff_kl": 0.0,
+        }
+
+    base_model.eval()
+    sft_model.eval()
+    b_backbone, b_head = unwrap_backbone_and_head(base_model)
+    t_backbone, t_head = unwrap_backbone_and_head(sft_model)
+
+    eff_temp = temperature if temperature > 0.0 else 1.0
+    bs = max(int(batch_size), 1)
+    scored: list[tuple[int, int, float]] = []  # (orig_idx, n_tokens, mean_kl)
+
+    for start in range(0, len(raw_samples), bs):
+        batch_items = raw_samples[start : start + bs]
+        batch = collator(batch_items)
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
+
+        shift_labels = labels[:, 1:]
+        valid_mask = shift_labels != -100  # [B, L-1]
+        row_counts = valid_mask.sum(dim=1).tolist()
+        n_valid = int(sum(row_counts))
+        if n_valid == 0:
+            continue
+
+        b_h = b_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+        t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+
+        kl_chunks: list[torch.Tensor] = []
+        for c_start in range(0, n_valid, logit_chunk_size):
+            c_end = min(c_start + logit_chunk_size, n_valid)
+            z_b = b_head(b_h[c_start:c_end]).float() / eff_temp
+            z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
+            log_p_base = F.log_softmax(z_b, dim=-1)
+            log_p_sft = F.log_softmax(z_t, dim=-1)
+            kl_tok = F.kl_div(log_p_sft, log_p_base, reduction="none", log_target=True).sum(dim=-1).clamp(min=0.0)
+            kl_chunks.append(kl_tok.cpu())
+
+        batch_kl_tok = torch.cat(kl_chunks, dim=0)
+        offset = 0
+        for local_i, n_i in enumerate(row_counts):
+            if n_i <= 0:
+                continue
+            seq_kl_mean = float(batch_kl_tok[offset : offset + n_i].mean().item())
+            scored.append((start + local_i, int(n_i), seq_kl_mean))
+            offset += n_i
+
+    if not scored:
+        return [], {
+            "sft_self_anchor_kl": 0.0,
+            "self_anchor_kept_seqs": 0,
+            "self_anchor_tokens": 0,
+            "self_anchor_trim_cutoff_kl": 0.0,
+        }
+
+    scored.sort(key=lambda item: item[2])
+    keep_frac = min(max(1.0 - float(trim_ratio), 0.0), 1.0)
+    n_keep = max(1, int(round(len(scored) * keep_frac)))
+    kept_scored = scored[:n_keep]
+    cutoff_kl = float(kept_scored[-1][2])
+
+    total_kept_tokens = sum(n_i for _, n_i, _ in kept_scored)
+    weighted_kl_sum = sum(n_i * kl_i for _, n_i, kl_i in kept_scored)
+    sft_self_anchor_kl = weighted_kl_sum / max(total_kept_tokens, 1)
+
+    kept_samples: list[dict[str, Any]] = []
+    for orig_idx, n_i, kl_i in kept_scored:
+        rec = dict(raw_samples[orig_idx])
+        rec["sft_kl_base_to_sft"] = float(kl_i)
+        rec["valid_tokens"] = int(n_i)
+        kept_samples.append(rec)
+
+    return kept_samples, {
+        "sft_self_anchor_kl": float(sft_self_anchor_kl),
+        "self_anchor_kept_seqs": int(n_keep),
+        "self_anchor_tokens": int(total_kept_tokens),
+        "self_anchor_trim_cutoff_kl": float(cutoff_kl),
+    }
+
+
+@torch.no_grad()
+def calibrate_tmsc_stage0(
+    base_model: nn.Module,
+    sft_model: nn.Module,
+    domain_probe_loader: DataLoader,
+    device: torch.device,
+    sft_self_anchor_kl: float,
+    beta: float = 0.0,
+    temperature: float = 1.0,
+    logit_chunk_size: int = 512,
+    outlier_quantile: float = 0.95,
+) -> dict[str, float]:
+    """
+    Stage-0 one-time calibration for TMSC:
+    1. Computes per-token D_beta(p_sft || p_0) on `domain_probe_loader`.
+    2. Sets tail-robust outlier scale tau_dom = max(Q_{outlier_quantile}, 0.5).
+    3. Initializes teacher cross-domain susceptibility mu_0 = C_gen^sft / max(D_dom(p_sft || p_0), 1e-6).
+    """
+    base_model.eval()
+    sft_model.eval()
+
+    b_backbone, b_head = unwrap_backbone_and_head(base_model)
+    t_backbone, t_head = unwrap_backbone_and_head(sft_model)
+
+    eff_temp = temperature if temperature > 0.0 else 1.0
+    q_prob = min(max(float(outlier_quantile), 0.50), 0.999)
+
+    div_chunks: list[torch.Tensor] = []
+    sum_base_nll = 0.0
+    sum_sft_nll = 0.0
+    total_tokens = 0
+
+    for batch in domain_probe_loader:
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
+
+        shift_labels = labels[:, 1:]
+        valid_mask = shift_labels != -100
+        valid_targets = shift_labels[valid_mask]
+        n_valid = int(valid_targets.numel())
+        if n_valid == 0:
+            continue
+
+        b_h = b_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+        t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+
+        for c_start in range(0, n_valid, logit_chunk_size):
+            c_end = min(c_start + logit_chunk_size, n_valid)
+            z_b = b_head(b_h[c_start:c_end]).float() / eff_temp
+            z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
+            y_c = valid_targets[c_start:c_end]
+
+            log_p_base = F.log_softmax(z_b, dim=-1)
+            log_p_sft = F.log_softmax(z_t, dim=-1)
+
+            tok_div = compute_token_divergence_beta(log_p=log_p_base, log_q=log_p_sft, beta=beta)
+            div_chunks.append(tok_div.cpu())
+            sum_base_nll += float(F.nll_loss(log_p_base, y_c, reduction="sum").item())
+            sum_sft_nll += float(F.nll_loss(log_p_sft, y_c, reduction="sum").item())
+
+        total_tokens += n_valid
+
+    if not div_chunks:
+        return {
+            "tau_dom": 0.5,
+            "d_dom_sft_beta": 0.0,
+            "base_dom_nll": 0.0,
+            "sft_dom_nll": 0.0,
+            "mu_0": float(sft_self_anchor_kl) / 1e-6,
+        }
+
+    all_tok_div = torch.cat(div_chunks, dim=0)
+    tau_dom = max(float(torch.quantile(all_tok_div, q_prob).item()), 0.5)
+    d_dom_sft = float(all_tok_div.mean().item())
+    mu_0 = float(sft_self_anchor_kl) / max(d_dom_sft, 1e-6)
+    denom = max(total_tokens, 1)
+
+    return {
+        "tau_dom": float(tau_dom),
+        "d_dom_sft_beta": float(d_dom_sft),
+        "base_dom_nll": float(sum_base_nll / denom),
+        "sft_dom_nll": float(sum_sft_nll / denom),
+        "mu_0": float(mu_0),
+    }
+
+
+@torch.no_grad()
+def solve_stage_alpha_tmsc(
+    ref_model: nn.Module,
+    sft_model: nn.Module,
+    probe_loader: DataLoader,
+    device: torch.device,
+    remaining_stages: int,
+    mu_bar: float,
+    tau_dom: float,
+    delta_L0: float | None = None,
+    alpha_min: float = 0.02,
+    alpha_max: float = 0.98,
+    grid_size: int = 32,
+    beta: float = 0.0,
+    temperature: float = 1.0,
+    interp_space: str = "logit",
+    logit_chunk_size: int = 512,
+    surplus_eps: float = 1e-3,
+    debt_cap: float = 1.5,
+) -> dict[str, Any]:
+    """
+    Thermodynamic Marginal-Surplus Continuation (TMSC) single-pass stage solver:
+    1. Evaluates prospective net continual-learning surplus S_t(alpha) and tail-robust
+       thermodynamic Fisher-Rao arc-length L_t(alpha) on a hybrid grid 0 = a_0 < ... < a_G = 1.
+    2. Locates equilibrium horizon alpha_eq = argmax S_t(alpha) with 3-point parabolic refinement.
+    3. Triggers natural early stopping when max S_t <= surplus_eps or alpha_eq <= 1e-4.
+    4. Divides L_t(alpha_eq) across remaining_stages with debt-dump ceiling kappa * delta_L0
+       and couples stage peak LR to achieved_L / delta_L0.
+    """
+    ref_model.eval()
+    sft_model.eval()
+
+    a_min = max(float(alpha_min), 1e-4)
+    a_max = min(max(float(alpha_max), a_min), 1.0)
+    tau = max(float(tau_dom), 1e-6)
+    r_stages = max(int(remaining_stages), 1)
+
+    # 1. Hybrid grid on [0.0, 1.0]
+    n_total = max(int(grid_size), 8)
+    n_log = max(n_total // 2, 3)
+    n_lin = max(n_total - n_log, 3)
+    lo_log_val = max(a_min, 1e-3)
+    if lo_log_val < 0.25:
+        log_lo, log_hi = math.log(lo_log_val), math.log(0.25)
+        log_pts = [math.exp(log_lo + (log_hi - log_lo) * i / (n_log - 1)) for i in range(n_log)]
+    else:
+        log_pts = [lo_log_val]
+    lin_pts = [0.25 + (1.0 - 0.25) * i / (n_lin - 1) for i in range(n_lin)]
+    alpha_grid = sorted(
+        set([0.0, a_min, a_max, 1.0] + [round(min(max(x, 0.0), 1.0), 6) for x in log_pts + lin_pts])
+    )
+    g_len = len(alpha_grid)
+
+    r_backbone, r_head = unwrap_backbone_and_head(ref_model)
+    t_backbone, t_head = unwrap_backbone_and_head(sft_model)
+
+    eff_temp = temperature if temperature > 0.0 else 1.0
+    nll_sums = [0.0 for _ in range(g_len)]
+    chord_div_sums = [0.0 for _ in range(g_len)]
+    inc_psi_div_sums = [0.0 for _ in range(g_len)]
+    total_tokens = 0
+
+    # 2. Single-pass chunk accumulation
+    for batch in probe_loader:
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
+
+        shift_labels = labels[:, 1:]
+        valid_mask = shift_labels != -100
+        valid_targets = shift_labels[valid_mask]
+        n_valid = int(valid_targets.numel())
+        if n_valid == 0:
+            continue
+
+        r_h = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+        t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+
+        for c_start in range(0, n_valid, logit_chunk_size):
+            c_end = min(c_start + logit_chunk_size, n_valid)
+            z_r = r_head(r_h[c_start:c_end]).float() / eff_temp
+            z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
+            y_c = valid_targets[c_start:c_end]
+
+            log_p_r = F.log_softmax(z_r, dim=-1)
+            prev_log_q = log_p_r
+            nll_sums[0] += float(F.nll_loss(log_p_r, y_c, reduction="sum").item())
+
+            for k in range(1, g_len):
+                a = alpha_grid[k]
+                log_q = _compute_anchor_log_probs(z_r, z_t, alpha=a, interp_space=interp_space)
+                nll_sums[k] += float(F.nll_loss(log_q, y_c, reduction="sum").item())
+                chord_div_sums[k] += float(
+                    compute_token_divergence_beta(log_p=log_p_r, log_q=log_q, beta=beta).sum().item()
+                )
+                inc_tok = compute_token_divergence_beta(log_p=prev_log_q, log_q=log_q, beta=beta)
+                inc_psi_div_sums[k] += float((tau * torch.log1p(inc_tok / tau)).sum().item())
+                prev_log_q = log_q
+
+        total_tokens += n_valid
+
+    # 3. Curve reconstruction
+    denom = max(total_tokens, 1)
+    nll_grid = [s / denom for s in nll_sums]
+    chord_grid = [max(s / denom, 0.0) for s in chord_div_sums]
+    surplus_grid = [(nll_grid[0] - nll_grid[k]) - float(mu_bar) * chord_grid[k] for k in range(g_len)]
+    L_grid = [0.0]
+    for k in range(1, g_len):
+        L_grid.append(L_grid[-1] + math.sqrt(max(inc_psi_div_sums[k] / denom, 0.0)))
+
+    # 4. Equilibrium horizon alpha_eq + 3-point parabolic refinement
+    k_best = max(range(g_len), key=lambda k: surplus_grid[k])
+    max_surplus = float(surplus_grid[k_best])
+    alpha_eq = float(alpha_grid[k_best])
+
+    if 0 < k_best < g_len - 1:
+        x0, x1, x2 = alpha_grid[k_best - 1], alpha_grid[k_best], alpha_grid[k_best + 1]
+        y0, y1, y2 = surplus_grid[k_best - 1], surplus_grid[k_best], surplus_grid[k_best + 1]
+        d01 = x0 - x1
+        d02 = x0 - x2
+        d12 = x1 - x2
+        if abs(d01 * d02 * d12) > 1e-18:
+            a_coef = (y0 / (d01 * d02)) - (y1 / (d01 * d12)) + (y2 / (d02 * d12))
+            b_coef = (
+                -y0 * (x1 + x2) / (d01 * d02)
+                + y1 * (x0 + x2) / (d01 * d12)
+                - y2 * (x0 + x1) / (d02 * d12)
+            )
+            c_coef = (
+                y0 * x1 * x2 / (d01 * d02)
+                - y1 * x0 * x2 / (d01 * d12)
+                + y2 * x0 * x1 / (d02 * d12)
+            )
+            if a_coef < -1e-12:
+                x_v = -b_coef / (2.0 * a_coef)
+                x_v = min(max(x_v, x0), x2)
+                y_v = a_coef * x_v * x_v + b_coef * x_v + c_coef
+                if y_v >= max_surplus:
+                    alpha_eq = float(x_v)
+                    max_surplus = float(y_v)
+
+    # 5. Natural early stopping
+    if max_surplus <= float(surplus_eps) or alpha_eq <= 1e-4:
+        return {
+            "should_stop": True,
+            "alpha": 0.0,
+            "raw_alpha": 0.0,
+            "lr_scale": 0.0,
+            "delta_L0": float(delta_L0 or 0.0),
+            "alpha_eq": float(alpha_eq),
+            "max_surplus": float(max_surplus),
+            "L_eq": 0.0,
+            "achieved_L": 0.0,
+            "achieved_div": 0.0,
+            "debt_capped": False,
+            "clamped": "early_stop",
+            "probe_tokens": total_tokens,
+        }
+
+    # 6. Arc-length step & stage LR scale
+    L_eq = _lin_interp(alpha_eq, alpha_grid, L_grid)
+    raw_step_L = L_eq / float(r_stages)
+    if delta_L0 is None or float(delta_L0) <= 0.0:
+        eff_delta_L0 = raw_step_L
+        target_L = raw_step_L
+        debt_capped = False
+    else:
+        eff_delta_L0 = float(delta_L0)
+        cap_val = max(float(debt_cap), 1.0) * eff_delta_L0
+        debt_capped = raw_step_L > cap_val
+        target_L = min(raw_step_L, cap_val)
+
+    if L_grid[-1] <= 1e-12:
+        raw_alpha = alpha_eq
+    else:
+        raw_alpha = _lin_interp(target_L, L_grid, alpha_grid)
+
+    if raw_alpha < a_min:
+        solved_alpha = a_min
+        clamped = "min"
+    elif raw_alpha > a_max:
+        solved_alpha = a_max
+        clamped = "max"
+    else:
+        solved_alpha = raw_alpha
+        clamped = "none"
+
+    achieved_L = _lin_interp(solved_alpha, alpha_grid, L_grid)
+    achieved_div = _lin_interp(solved_alpha, alpha_grid, chord_grid)
+    lr_scale = min(1.0, max(0.25, achieved_L / max(eff_delta_L0, 1e-8)))
+
+    return {
+        "should_stop": False,
+        "alpha": float(solved_alpha),
+        "raw_alpha": float(raw_alpha),
+        "lr_scale": float(lr_scale),
+        "delta_L0": float(eff_delta_L0),
+        "alpha_eq": float(alpha_eq),
+        "max_surplus": float(max_surplus),
+        "L_eq": float(L_eq),
+        "achieved_L": float(achieved_L),
+        "achieved_div": float(achieved_div),
+        "debt_capped": bool(debt_capped),
+        "clamped": clamped,
         "probe_tokens": total_tokens,
     }

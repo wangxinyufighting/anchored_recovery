@@ -76,6 +76,7 @@ def evaluate_domain_probe(
     token_alpha_max: float = 0.90,
     token_alpha_tau: float = 0.15,
     token_kl_delta: float = 0.10,
+    base_probe_cache: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     """
     Evaluates exact Table-4 stage diagnostics on a fixed subset of target-domain samples:
@@ -85,6 +86,7 @@ def evaluate_domain_probe(
     - nll_dom: E[ -log p_{t+1}(y | h) ]     (target-domain token NLL)
     - mean_alpha_t: E[ alpha_t(h) ]         (effective mean token anchor weight)
     - domain_step_div_beta: E[ D_beta(p_{t+1} || p_t) ] (realized stage divergence step)
+    - domain_div_from_base_beta: E[ D_beta(p_{t+1} || p_0) ] (cumulative origin divergence when base_probe_cache is provided)
     """
     student_model.eval()
     ref_model.eval()
@@ -94,6 +96,15 @@ def evaluate_domain_probe(
     r_backbone, r_head = unwrap_backbone_and_head(ref_model)
     t_backbone, t_head = unwrap_backbone_and_head(sft_model)
 
+    b_hidden_cpu: torch.Tensor | None = None
+    b_w_gpu: torch.Tensor | None = None
+    b_b_gpu: torch.Tensor | None = None
+    if base_probe_cache is not None and base_probe_cache.get("hidden") is not None:
+        b_hidden_cpu = base_probe_cache["hidden"]
+        b_w_gpu = base_probe_cache["head_weight"].to(device=device, non_blocking=True)
+        if base_probe_cache.get("head_bias") is not None:
+            b_b_gpu = base_probe_cache["head_bias"].to(device=device, non_blocking=True)
+
     eff_temp = temperature if temperature > 0.0 else 1.0
     sum_eps = 0.0
     sum_tv = 0.0
@@ -101,64 +112,78 @@ def evaluate_domain_probe(
     sum_nll = 0.0
     sum_alpha = 0.0
     sum_step_div = 0.0
+    sum_base_div = 0.0
     total_tokens = 0
 
-    for batch in probe_loader:
-        input_ids = batch["input_ids"].to(device, non_blocking=True)
-        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-        labels = batch["labels"].to(device, non_blocking=True)
+    try:
+        for batch in probe_loader:
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            labels = batch["labels"].to(device, non_blocking=True)
 
-        shift_labels = labels[:, 1:]
-        valid_mask = shift_labels != -100
-        valid_targets = shift_labels[valid_mask]
-        n_valid = int(valid_targets.numel())
-        if n_valid == 0:
-            continue
+            shift_labels = labels[:, 1:]
+            valid_mask = shift_labels != -100
+            valid_targets = shift_labels[valid_mask]
+            n_valid = int(valid_targets.numel())
+            if n_valid == 0:
+                continue
 
-        s_h = s_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
-        r_h = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
-        t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+            s_h = s_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+            r_h = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+            t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
 
-        for c_start in range(0, n_valid, logit_chunk_size):
-            c_end = min(c_start + logit_chunk_size, n_valid)
-            z_s = s_head(s_h[c_start:c_end]).float() / eff_temp
-            z_r = r_head(r_h[c_start:c_end]).float() / eff_temp
-            z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
-            y_c = valid_targets[c_start:c_end]
+            for c_start in range(0, n_valid, logit_chunk_size):
+                c_end = min(c_start + logit_chunk_size, n_valid)
+                z_s = s_head(s_h[c_start:c_end]).float() / eff_temp
+                z_r = r_head(r_h[c_start:c_end]).float() / eff_temp
+                z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
+                y_c = valid_targets[c_start:c_end]
 
-            log_p_s = F.log_softmax(z_s, dim=-1)
-            log_p_r = F.log_softmax(z_r, dim=-1)
-            log_p_t = F.log_softmax(z_t, dim=-1)
-            alpha_tok = compute_token_alpha(
-                z_r,
-                z_t,
-                alpha=alpha,
-                token_alpha_mode=token_alpha_mode,
-                token_alpha_min=token_alpha_min,
-                token_alpha_max=token_alpha_max,
-                token_alpha_tau=token_alpha_tau,
-                target_ids=y_c,
-                token_kl_delta=token_kl_delta,
-            )
-            log_q = _compute_anchor_log_probs(z_r, z_t, alpha=alpha_tok, interp_space=interp_space)
+                log_p_s = F.log_softmax(z_s, dim=-1)
+                log_p_r = F.log_softmax(z_r, dim=-1)
+                log_p_t = F.log_softmax(z_t, dim=-1)
+                alpha_tok = compute_token_alpha(
+                    z_r,
+                    z_t,
+                    alpha=alpha,
+                    token_alpha_mode=token_alpha_mode,
+                    token_alpha_min=token_alpha_min,
+                    token_alpha_max=token_alpha_max,
+                    token_alpha_tau=token_alpha_tau,
+                    target_ids=y_c,
+                    token_kl_delta=token_kl_delta,
+                )
+                log_q = _compute_anchor_log_probs(z_r, z_t, alpha=alpha_tok, interp_space=interp_space)
 
-            p_s = log_p_s.exp()
-            p_r = log_p_r.exp()
+                p_s = log_p_s.exp()
+                p_r = log_p_r.exp()
 
-            sum_eps += float(F.kl_div(log_p_s, log_q, reduction="sum", log_target=True).item())
-            sum_tv += float((0.5 * (p_s - p_r).abs().sum(dim=-1)).sum().item())
-            sum_d_sft += float(F.kl_div(log_p_t, log_p_s, reduction="sum", log_target=True).item())
-            sum_nll += float(F.nll_loss(log_p_s, y_c, reduction="sum").item())
-            sum_alpha += float(alpha_tok.sum().item())
-            # NOTE on argument order: compute_token_divergence_beta(log_p, log_q, beta) computes D_beta(q || p).
-            # Training minimizes D_beta(q_alpha || p_t), so realized step D_beta(p_{t+1} || p_t) passes
-            # log_p=log_p_r (p_t) and log_q=log_p_s (p_{t+1}).
-            sum_step_div += float(compute_token_divergence_beta(log_p=log_p_r, log_q=log_p_s, beta=beta).sum().item())
+                sum_eps += float(F.kl_div(log_p_s, log_q, reduction="sum", log_target=True).item())
+                sum_tv += float((0.5 * (p_s - p_r).abs().sum(dim=-1)).sum().item())
+                sum_d_sft += float(F.kl_div(log_p_t, log_p_s, reduction="sum", log_target=True).item())
+                sum_nll += float(F.nll_loss(log_p_s, y_c, reduction="sum").item())
+                sum_alpha += float(alpha_tok.sum().item())
+                # NOTE on argument order: compute_token_divergence_beta(log_p, log_q, beta) computes D_beta(q || p).
+                # Training minimizes D_beta(q_alpha || p_t), so realized step D_beta(p_{t+1} || p_t) passes
+                # log_p=log_p_r (p_t) and log_q=log_p_s (p_{t+1}).
+                sum_step_div += float(compute_token_divergence_beta(log_p=log_p_r, log_q=log_p_s, beta=beta).sum().item())
 
-        total_tokens += n_valid
+                if b_hidden_cpu is not None and b_w_gpu is not None:
+                    b_h_c = b_hidden_cpu[total_tokens + c_start : total_tokens + c_end].to(
+                        device=device, dtype=b_w_gpu.dtype, non_blocking=True
+                    )
+                    z_b = F.linear(b_h_c, b_w_gpu, b_b_gpu).float() / eff_temp
+                    log_p_base = F.log_softmax(z_b, dim=-1)
+                    sum_base_div += float(
+                        compute_token_divergence_beta(log_p=log_p_base, log_q=log_p_s, beta=beta).sum().item()
+                    )
+
+            total_tokens += n_valid
+    finally:
+        del b_w_gpu, b_b_gpu
 
     denom = max(total_tokens, 1)
-    return {
+    result = {
         "domain_eps_kl_q_to_p": sum_eps / denom,
         "domain_U_tv_update": sum_tv / denom,
         "domain_D_kl_p_to_sft": sum_d_sft / denom,
@@ -167,6 +192,9 @@ def evaluate_domain_probe(
         "domain_step_div_beta": sum_step_div / denom,
         "domain_probe_tokens": total_tokens,
     }
+    if b_hidden_cpu is not None:
+        result["domain_div_from_base_beta"] = sum_base_div / denom
+    return result
 
 
 @torch.no_grad()
@@ -827,10 +855,12 @@ def calibrate_tmsc_stage0(
     temperature: float = 1.0,
     logit_chunk_size: int = 512,
     outlier_quantile: float = 0.95,
-) -> dict[str, float]:
+) -> tuple[dict[str, float], dict[str, Any]]:
     """
     Stage-0 one-time calibration for TMSC:
-    1. Computes per-token D_beta(p_sft || p_0) on `domain_probe_loader`.
+    1. Computes per-token D_beta(p_sft || p_0) on `domain_probe_loader` and caches
+       `p_0` probe hidden states + head parameters on CPU RAM (zero training GPU VRAM)
+       for exact origin-referenced divergence increments D_beta(q_alpha || p_0) - D_beta(p_t || p_0).
     2. Sets tail-robust outlier scale tau_dom = max(Q_{outlier_quantile}, 0.5).
     3. Initializes teacher cross-domain susceptibility mu_0 = C_gen^sft / max(D_dom(p_sft || p_0), 1e-6).
     """
@@ -844,6 +874,7 @@ def calibrate_tmsc_stage0(
     q_prob = min(max(float(outlier_quantile), 0.50), 0.999)
 
     div_chunks: list[torch.Tensor] = []
+    base_h_chunks: list[torch.Tensor] = []
     sum_base_nll = 0.0
     sum_sft_nll = 0.0
     total_tokens = 0
@@ -862,6 +893,7 @@ def calibrate_tmsc_stage0(
 
         b_h = b_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
         t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+        base_h_chunks.append(b_h.detach().cpu())
 
         for c_start in range(0, n_valid, logit_chunk_size):
             c_end = min(c_start + logit_chunk_size, n_valid)
@@ -879,14 +911,24 @@ def calibrate_tmsc_stage0(
 
         total_tokens += n_valid
 
+    b_bias = getattr(b_head, "bias", None)
+    base_probe_cache: dict[str, Any] = {
+        "hidden": torch.cat(base_h_chunks, dim=0) if base_h_chunks else None,
+        "head_weight": b_head.weight.detach().cpu().clone(),
+        "head_bias": b_bias.detach().cpu().clone() if b_bias is not None else None,
+    }
+
     if not div_chunks:
-        return {
-            "tau_dom": 0.5,
-            "d_dom_sft_beta": 0.0,
-            "base_dom_nll": 0.0,
-            "sft_dom_nll": 0.0,
-            "mu_0": float(sft_self_anchor_kl) / 1e-6,
-        }
+        return (
+            {
+                "tau_dom": 0.5,
+                "d_dom_sft_beta": 0.0,
+                "base_dom_nll": 0.0,
+                "sft_dom_nll": 0.0,
+                "mu_0": float(sft_self_anchor_kl) / 1e-6,
+            },
+            base_probe_cache,
+        )
 
     all_tok_div = torch.cat(div_chunks, dim=0)
     tau_dom = max(float(torch.quantile(all_tok_div, q_prob).item()), 0.5)
@@ -894,13 +936,16 @@ def calibrate_tmsc_stage0(
     mu_0 = float(sft_self_anchor_kl) / max(d_dom_sft, 1e-6)
     denom = max(total_tokens, 1)
 
-    return {
-        "tau_dom": float(tau_dom),
-        "d_dom_sft_beta": float(d_dom_sft),
-        "base_dom_nll": float(sum_base_nll / denom),
-        "sft_dom_nll": float(sum_sft_nll / denom),
-        "mu_0": float(mu_0),
-    }
+    return (
+        {
+            "tau_dom": float(tau_dom),
+            "d_dom_sft_beta": float(d_dom_sft),
+            "base_dom_nll": float(sum_base_nll / denom),
+            "sft_dom_nll": float(sum_sft_nll / denom),
+            "mu_0": float(mu_0),
+        },
+        base_probe_cache,
+    )
 
 
 @torch.no_grad()
@@ -912,7 +957,9 @@ def solve_stage_alpha_tmsc(
     remaining_stages: int,
     mu_bar: float,
     tau_dom: float,
-    delta_L0: float | None = None,
+    base_probe_cache: dict[str, Any] | None = None,
+    one_minus_cum_eta: float = 1.0,
+    delta_eta0: float | None = None,
     alpha_min: float = 0.02,
     alpha_max: float = 0.98,
     grid_size: int = 32,
@@ -925,20 +972,22 @@ def solve_stage_alpha_tmsc(
 ) -> dict[str, Any]:
     """
     Thermodynamic Marginal-Surplus Continuation (TMSC) single-pass stage solver:
-    1. Evaluates prospective net continual-learning surplus S_t(alpha) and tail-robust
-       thermodynamic Fisher-Rao arc-length L_t(alpha) on a hybrid grid 0 = a_0 < ... < a_G = 1.
+    1. Evaluates origin-consistent prospective net continual-learning surplus:
+           S_t(alpha) = [L_dom(p_t) - L_dom(q_alpha)] - mu_bar * max(0, D_beta(q_alpha || p_0) - D_beta(p_t || p_0))
+       on a hybrid grid 0 = a_0 < ... < a_G = 1, eliminating the (2t + 1) chord-vs-step distortion.
     2. Locates equilibrium horizon alpha_eq = argmax S_t(alpha) with 3-point parabolic refinement.
     3. Triggers natural early stopping when max S_t <= surplus_eps or alpha_eq <= 1e-4.
-    4. Divides L_t(alpha_eq) across remaining_stages with debt-dump ceiling kappa * delta_L0
-       and couples stage peak LR to achieved_L / delta_L0.
+    4. Paces along the e-geodesic affine parameter (alpha_t = alpha_eq / remaining_stages) to avoid
+       152k-vocab tail-curvature crawling, with global-step debt ceiling kappa * delta_eta0
+       and peak-LR coupling achieved_delta_eta / delta_eta0.
     """
     ref_model.eval()
     sft_model.eval()
 
     a_min = max(float(alpha_min), 1e-4)
     a_max = min(max(float(alpha_max), a_min), 1.0)
-    tau = max(float(tau_dom), 1e-6)
     r_stages = max(int(remaining_stages), 1)
+    rem_weight = max(float(one_minus_cum_eta), 1e-6)
 
     # 1. Hybrid grid on [0.0, 1.0]
     n_total = max(int(grid_size), 8)
@@ -959,59 +1008,84 @@ def solve_stage_alpha_tmsc(
     r_backbone, r_head = unwrap_backbone_and_head(ref_model)
     t_backbone, t_head = unwrap_backbone_and_head(sft_model)
 
+    b_hidden_cpu: torch.Tensor | None = None
+    b_w_gpu: torch.Tensor | None = None
+    b_b_gpu: torch.Tensor | None = None
+    if base_probe_cache is not None and base_probe_cache.get("hidden") is not None:
+        b_hidden_cpu = base_probe_cache["hidden"]
+        b_w_gpu = base_probe_cache["head_weight"].to(device=device, non_blocking=True)
+        if base_probe_cache.get("head_bias") is not None:
+            b_b_gpu = base_probe_cache["head_bias"].to(device=device, non_blocking=True)
+
     eff_temp = temperature if temperature > 0.0 else 1.0
     nll_sums = [0.0 for _ in range(g_len)]
-    chord_div_sums = [0.0 for _ in range(g_len)]
-    inc_psi_div_sums = [0.0 for _ in range(g_len)]
+    base_div_sums = [0.0 for _ in range(g_len)]
+    step_div_sums = [0.0 for _ in range(g_len)]
     total_tokens = 0
 
     # 2. Single-pass chunk accumulation
-    for batch in probe_loader:
-        input_ids = batch["input_ids"].to(device, non_blocking=True)
-        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-        labels = batch["labels"].to(device, non_blocking=True)
+    try:
+        for batch in probe_loader:
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            labels = batch["labels"].to(device, non_blocking=True)
 
-        shift_labels = labels[:, 1:]
-        valid_mask = shift_labels != -100
-        valid_targets = shift_labels[valid_mask]
-        n_valid = int(valid_targets.numel())
-        if n_valid == 0:
-            continue
+            shift_labels = labels[:, 1:]
+            valid_mask = shift_labels != -100
+            valid_targets = shift_labels[valid_mask]
+            n_valid = int(valid_targets.numel())
+            if n_valid == 0:
+                continue
 
-        r_h = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
-        t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+            r_h = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+            t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
 
-        for c_start in range(0, n_valid, logit_chunk_size):
-            c_end = min(c_start + logit_chunk_size, n_valid)
-            z_r = r_head(r_h[c_start:c_end]).float() / eff_temp
-            z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
-            y_c = valid_targets[c_start:c_end]
+            for c_start in range(0, n_valid, logit_chunk_size):
+                c_end = min(c_start + logit_chunk_size, n_valid)
+                z_r = r_head(r_h[c_start:c_end]).float() / eff_temp
+                z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
+                y_c = valid_targets[c_start:c_end]
 
-            log_p_r = F.log_softmax(z_r, dim=-1)
-            prev_log_q = log_p_r
-            nll_sums[0] += float(F.nll_loss(log_p_r, y_c, reduction="sum").item())
+                log_p_r = F.log_softmax(z_r, dim=-1)
+                if b_hidden_cpu is not None and b_w_gpu is not None:
+                    b_h_c = b_hidden_cpu[total_tokens + c_start : total_tokens + c_end].to(
+                        device=device, dtype=b_w_gpu.dtype, non_blocking=True
+                    )
+                    z_b = F.linear(b_h_c, b_w_gpu, b_b_gpu).float() / eff_temp
+                    log_p_base = F.log_softmax(z_b, dim=-1)
+                else:
+                    log_p_base = log_p_r
 
-            for k in range(1, g_len):
-                a = alpha_grid[k]
-                log_q = _compute_anchor_log_probs(z_r, z_t, alpha=a, interp_space=interp_space)
-                nll_sums[k] += float(F.nll_loss(log_q, y_c, reduction="sum").item())
-                chord_div_sums[k] += float(
-                    compute_token_divergence_beta(log_p=log_p_r, log_q=log_q, beta=beta).sum().item()
+                nll_sums[0] += float(F.nll_loss(log_p_r, y_c, reduction="sum").item())
+                base_div_sums[0] += float(
+                    compute_token_divergence_beta(log_p=log_p_base, log_q=log_p_r, beta=beta).sum().item()
                 )
-                inc_tok = compute_token_divergence_beta(log_p=prev_log_q, log_q=log_q, beta=beta)
-                inc_psi_div_sums[k] += float((tau * torch.log1p(inc_tok / tau)).sum().item())
-                prev_log_q = log_q
 
-        total_tokens += n_valid
+                for k in range(1, g_len):
+                    a = alpha_grid[k]
+                    log_q = _compute_anchor_log_probs(z_r, z_t, alpha=a, interp_space=interp_space)
+                    nll_sums[k] += float(F.nll_loss(log_q, y_c, reduction="sum").item())
+                    base_div_sums[k] += float(
+                        compute_token_divergence_beta(log_p=log_p_base, log_q=log_q, beta=beta).sum().item()
+                    )
+                    step_div_sums[k] += float(
+                        compute_token_divergence_beta(log_p=log_p_r, log_q=log_q, beta=beta).sum().item()
+                    )
 
-    # 3. Curve reconstruction
+            total_tokens += n_valid
+    finally:
+        del b_w_gpu, b_b_gpu
+
+    # 3. Curve reconstruction (origin-consistent general drift prediction)
     denom = max(total_tokens, 1)
     nll_grid = [s / denom for s in nll_sums]
-    chord_grid = [max(s / denom, 0.0) for s in chord_div_sums]
-    surplus_grid = [(nll_grid[0] - nll_grid[k]) - float(mu_bar) * chord_grid[k] for k in range(g_len)]
-    L_grid = [0.0]
-    for k in range(1, g_len):
-        L_grid.append(L_grid[-1] + math.sqrt(max(inc_psi_div_sums[k] / denom, 0.0)))
+    base_div_grid = [max(s / denom, 0.0) for s in base_div_sums]
+    step_div_grid = [max(s / denom, 0.0) for s in step_div_sums]
+    d_pt_0 = base_div_grid[0]
+    surplus_grid = [
+        (nll_grid[0] - nll_grid[k]) - float(mu_bar) * max(0.0, base_div_grid[k] - d_pt_0)
+        for k in range(g_len)
+    ]
 
     # 4. Equilibrium horizon alpha_eq + 3-point parabolic refinement
     k_best = max(range(g_len), key=lambda k: surplus_grid[k])
@@ -1051,60 +1125,59 @@ def solve_stage_alpha_tmsc(
             "alpha": 0.0,
             "raw_alpha": 0.0,
             "lr_scale": 0.0,
-            "delta_L0": float(delta_L0 or 0.0),
+            "delta_eta0": float(delta_eta0 or 0.0),
             "alpha_eq": float(alpha_eq),
             "max_surplus": float(max_surplus),
-            "L_eq": 0.0,
-            "achieved_L": 0.0,
+            "d_pt_0": float(d_pt_0),
+            "achieved_delta_eta": 0.0,
             "achieved_div": 0.0,
+            "achieved_base_div_delta": 0.0,
             "debt_capped": False,
             "clamped": "early_stop",
             "probe_tokens": total_tokens,
         }
 
-    # 6. Arc-length step & stage LR scale
-    L_eq = _lin_interp(alpha_eq, alpha_grid, L_grid)
-    raw_step_L = L_eq / float(r_stages)
-    if delta_L0 is None or float(delta_L0) <= 0.0:
-        eff_delta_L0 = raw_step_L
-        target_L = raw_step_L
+    # 6. e-Geodesic uniform logit pacing (alpha_t = alpha_eq / remaining_stages) + global-step debt cap & LR scale
+    raw_alpha = alpha_eq / float(r_stages)
+    raw_delta_eta = rem_weight * raw_alpha
+    if delta_eta0 is None or float(delta_eta0) <= 0.0:
+        eff_delta_eta0 = raw_delta_eta
+        target_delta_eta = raw_delta_eta
         debt_capped = False
     else:
-        eff_delta_L0 = float(delta_L0)
-        cap_val = max(float(debt_cap), 1.0) * eff_delta_L0
-        debt_capped = raw_step_L > cap_val
-        target_L = min(raw_step_L, cap_val)
+        eff_delta_eta0 = float(delta_eta0)
+        cap_val = max(float(debt_cap), 1.0) * eff_delta_eta0
+        debt_capped = raw_delta_eta > cap_val
+        target_delta_eta = min(raw_delta_eta, cap_val)
 
-    if L_grid[-1] <= 1e-12:
-        raw_alpha = alpha_eq
-    else:
-        raw_alpha = _lin_interp(target_L, L_grid, alpha_grid)
-
-    if raw_alpha < a_min:
+    capped_alpha = target_delta_eta / rem_weight
+    if capped_alpha < a_min:
         solved_alpha = a_min
         clamped = "min"
-    elif raw_alpha > a_max:
+    elif capped_alpha > a_max:
         solved_alpha = a_max
         clamped = "max"
     else:
-        solved_alpha = raw_alpha
+        solved_alpha = capped_alpha
         clamped = "none"
 
-    achieved_L = _lin_interp(solved_alpha, alpha_grid, L_grid)
-    achieved_div = _lin_interp(solved_alpha, alpha_grid, chord_grid)
-    lr_scale = min(1.0, max(0.25, achieved_L / max(eff_delta_L0, 1e-8)))
+    achieved_delta_eta = rem_weight * solved_alpha
+    achieved_div = _lin_interp(solved_alpha, alpha_grid, step_div_grid)
+    achieved_base_div_delta = max(0.0, _lin_interp(solved_alpha, alpha_grid, base_div_grid) - d_pt_0)
+    lr_scale = min(1.0, max(0.25, achieved_delta_eta / max(eff_delta_eta0, 1e-8)))
 
     return {
         "should_stop": False,
         "alpha": float(solved_alpha),
         "raw_alpha": float(raw_alpha),
         "lr_scale": float(lr_scale),
-        "delta_L0": float(eff_delta_L0),
+        "delta_eta0": float(eff_delta_eta0),
         "alpha_eq": float(alpha_eq),
         "max_surplus": float(max_surplus),
-        "L_eq": float(L_eq),
-        "achieved_L": float(achieved_L),
+        "d_pt_0": float(d_pt_0),
+        "achieved_delta_eta": float(achieved_delta_eta),
         "achieved_div": float(achieved_div),
+        "achieved_base_div_delta": float(achieved_base_div_delta),
         "debt_capped": bool(debt_capped),
         "clamped": clamped,
         "probe_tokens": total_tokens,

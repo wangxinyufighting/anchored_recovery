@@ -129,7 +129,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--self_anchor_trim_ratio", type=float, default=0.10, help="Top fraction of SFT-divergent self-anchor dialogues to drop at Stage 0")
     parser.add_argument("--tmsc_ema_rho", type=float, default=0.5, help="EMA update rate rho for cross-domain interference susceptibility mu_bar")
     parser.add_argument("--tmsc_surplus_eps", type=float, default=1e-3, help="Early-stop threshold eps_surplus (nats/token) on max net continual-learning surplus")
-    parser.add_argument("--tmsc_debt_cap", type=float, default=1.5, help="Debt-dump ceiling kappa limiting per-stage Fisher arc-length step <= kappa * Delta L_0 in TMSC")
+    parser.add_argument("--tmsc_debt_cap", type=float, default=1.5, help="Debt-dump ceiling kappa limiting per-stage global e-geodesic step <= kappa * Delta eta_0 in TMSC")
     parser.add_argument("--tmsc_alpha_min", type=float, default=0.02, help="Lower bound alpha_min for TMSC stage solver")
     parser.add_argument("--tmsc_alpha_max", type=float, default=0.98, help="Upper bound alpha_max for TMSC stage solver")
     parser.add_argument("--interp_space", type=str, default="logit", choices=["logit", "prob"])
@@ -447,10 +447,12 @@ def main() -> None:
 
     # 3a. TMSC Startup: rank-sharded base self-anchor synthesis (zero external general data)
     self_anchor_loader: DataLoader | None = None
+    tmsc_base_cache: dict[str, Any] | None = None
     tmsc_mu_bar: float = 0.0
     tmsc_tau_dom: float = 0.5
     tmsc_prev_sa_kl: float = 0.0
-    tmsc_delta_L0: float | None = None
+    tmsc_prev_dom_base_div: float = 0.0
+    tmsc_delta_eta0: float | None = None
     raw_self_anchor_samples: list[dict[str, Any]] = []
     if use_tmsc_stage:
         keep_frac = max(1.0 - float(args.self_anchor_trim_ratio), 0.1)
@@ -548,7 +550,7 @@ def main() -> None:
                 self_anchor_loader = DataLoader(
                     self_anchor_ds, batch_size=args.probe_batch_size, shuffle=False, collate_fn=collator
                 )
-                tmsc_calib = calibrate_tmsc_stage0(
+                tmsc_calib, tmsc_base_cache = calibrate_tmsc_stage0(
                     base_model=ref_model,
                     sft_model=sft_model,
                     domain_probe_loader=domain_probe_loader,
@@ -561,7 +563,8 @@ def main() -> None:
                 tmsc_mu_bar = float(tmsc_calib["mu_0"])
                 tmsc_tau_dom = float(tmsc_calib["tau_dom"])
                 tmsc_prev_sa_kl = 0.0
-                tmsc_delta_L0 = None
+                tmsc_prev_dom_base_div = 0.0
+                tmsc_delta_eta0 = None
                 baseline_record.update(sa_filter_info)
                 baseline_record.update({f"tmsc_{k}": v for k, v in tmsc_calib.items()})
                 accelerator.print(
@@ -732,7 +735,9 @@ def main() -> None:
                     remaining_stages=eff_stages - stage_t,
                     mu_bar=tmsc_mu_bar,
                     tau_dom=tmsc_tau_dom,
-                    delta_L0=tmsc_delta_L0,
+                    base_probe_cache=tmsc_base_cache,
+                    one_minus_cum_eta=one_minus_cum_eta,
+                    delta_eta0=tmsc_delta_eta0,
                     alpha_min=args.tmsc_alpha_min,
                     alpha_max=args.tmsc_alpha_max,
                     grid_size=max(args.stage_alpha_grid_size, 32),
@@ -746,8 +751,8 @@ def main() -> None:
                 early_stop_stage = bool(stage_alpha_info["should_stop"])
                 cur_stage_alpha = float(stage_alpha_info["alpha"])
                 stage_lr_mult = float(stage_alpha_info["lr_scale"])
-                if float(stage_alpha_info["delta_L0"]) > 0.0:
-                    tmsc_delta_L0 = float(stage_alpha_info["delta_L0"])
+                if float(stage_alpha_info["delta_eta0"]) > 0.0:
+                    tmsc_delta_eta0 = float(stage_alpha_info["delta_eta0"])
                 tmsc_alpha_eq = float(stage_alpha_info["alpha_eq"])
                 tmsc_max_surplus = float(stage_alpha_info["max_surplus"])
             else:
@@ -759,7 +764,7 @@ def main() -> None:
                         1.0 if early_stop_stage else 0.0,
                         cur_stage_alpha,
                         stage_lr_mult,
-                        float(tmsc_delta_L0 or 0.0),
+                        float(tmsc_delta_eta0 or 0.0),
                         tmsc_alpha_eq,
                         tmsc_max_surplus,
                     ],
@@ -770,7 +775,7 @@ def main() -> None:
                 early_stop_stage = bool(sync_buf[0].item() > 0.5)
                 cur_stage_alpha = float(sync_buf[1].item())
                 stage_lr_mult = float(sync_buf[2].item())
-                tmsc_delta_L0 = float(sync_buf[3].item()) if sync_buf[3].item() > 0.0 else None
+                tmsc_delta_eta0 = float(sync_buf[3].item()) if sync_buf[3].item() > 0.0 else None
                 tmsc_alpha_eq = float(sync_buf[4].item())
                 tmsc_max_surplus = float(sync_buf[5].item())
         elif use_uniform_eta_stage:
@@ -862,8 +867,8 @@ def main() -> None:
             accelerator.print(
                 f"[Stage {stage_t} TMSC Solver] alpha_t={cur_stage_alpha:.4f} (raw={stage_alpha_info['raw_alpha']:.4f}) | "
                 f"alpha_eq={stage_alpha_info['alpha_eq']:.4f} | max_surplus={stage_alpha_info['max_surplus']:.6f} | "
-                f"mu_bar={tmsc_mu_bar:.6f} | L_eq={stage_alpha_info['L_eq']:.4f} | "
-                f"achieved_L={stage_alpha_info['achieved_L']:.4f} (dL_0={stage_alpha_info['delta_L0']:.4f}, debt_cap={stage_alpha_info['debt_capped']}) | "
+                f"mu_bar={tmsc_mu_bar:.6f} | d_pt_0={stage_alpha_info['d_pt_0']:.4f} | "
+                f"d_eta={stage_alpha_info['achieved_delta_eta']:.4f} (d_eta0={stage_alpha_info['delta_eta0']:.4f}, debt_cap={stage_alpha_info['debt_capped']}) | "
                 f"lr_scale={stage_lr_mult:.3f} | clamped={stage_alpha_info['clamped']} | probe_tokens={stage_alpha_info['probe_tokens']}"
             )
 
@@ -1064,12 +1069,14 @@ def main() -> None:
                     stage_metrics["tmsc_alpha_eq"] = stage_alpha_info["alpha_eq"]
                     stage_metrics["tmsc_max_surplus"] = stage_alpha_info["max_surplus"]
                     stage_metrics["tmsc_lr_scale"] = stage_alpha_info["lr_scale"]
-                    stage_metrics["tmsc_L_eq"] = stage_alpha_info["L_eq"]
-                    stage_metrics["tmsc_achieved_L"] = stage_alpha_info["achieved_L"]
+                    stage_metrics["tmsc_d_pt_0"] = stage_alpha_info["d_pt_0"]
+                    stage_metrics["tmsc_achieved_delta_eta"] = stage_alpha_info["achieved_delta_eta"]
+                    stage_metrics["tmsc_delta_eta0"] = stage_alpha_info["delta_eta0"]
                     stage_metrics["tmsc_achieved_div"] = stage_alpha_info["achieved_div"]
+                    stage_metrics["tmsc_achieved_base_div_delta"] = stage_alpha_info["achieved_base_div_delta"]
                     stage_metrics["tmsc_debt_capped"] = stage_alpha_info["debt_capped"]
                     stage_metrics["stage_alpha_clamped"] = stage_alpha_info["clamped"]
-            # (a) Domain probe while ref_model is still p_t
+            # (a) Domain probe while ref_model is still p_t (also computes exact D_beta(p_{t+1} || p_0) via tmsc_base_cache)
             dom_m = evaluate_domain_probe(
                 student_model=unwrapped_student,
                 ref_model=ref_model,
@@ -1086,6 +1093,7 @@ def main() -> None:
                 token_alpha_max=args.token_alpha_max,
                 token_alpha_tau=args.token_alpha_tau,
                 token_kl_delta=args.token_kl_delta,
+                base_probe_cache=tmsc_base_cache if use_tmsc_stage else None,
             )
             stage_metrics.update(dom_m)
 
@@ -1102,13 +1110,28 @@ def main() -> None:
                     logit_chunk_size=args.logit_chunk_size,
                 )
                 cur_sa_kl = float(sa_m["general_kl_base_to_p"])
-                step_dom_div = float(dom_m["domain_step_div_beta"])
+                cur_dom_base_div = float(dom_m.get("domain_div_from_base_beta", dom_m["domain_step_div_beta"]))
                 delta_gen_kl = max(0.0, cur_sa_kl - tmsc_prev_sa_kl)
-                mu_marg = delta_gen_kl / max(step_dom_div, 1e-6)
-                tmsc_mu_bar = (1.0 - args.tmsc_ema_rho) * tmsc_mu_bar + args.tmsc_ema_rho * mu_marg
+                delta_dom_base_div = cur_dom_base_div - tmsc_prev_dom_base_div
+
+                # Origin-consistent chord-marginal susceptibility with small-step secant guard
+                # (eliminates the artificial (2t + 1) blow-up from dividing chord KL by local step KL)
+                mu_secant = cur_sa_kl / max(cur_dom_base_div, 1e-4)
+                if delta_dom_base_div >= 0.02:
+                    mu_obs = delta_gen_kl / delta_dom_base_div
+                elif delta_dom_base_div > 0.0:
+                    w_chord = delta_dom_base_div / 0.02
+                    mu_chord = delta_gen_kl / max(delta_dom_base_div, 1e-4)
+                    mu_obs = w_chord * mu_chord + (1.0 - w_chord) * mu_secant
+                else:
+                    mu_obs = mu_secant
+
+                tmsc_mu_bar = (1.0 - args.tmsc_ema_rho) * tmsc_mu_bar + args.tmsc_ema_rho * mu_obs
                 tmsc_prev_sa_kl = cur_sa_kl
+                tmsc_prev_dom_base_div = cur_dom_base_div
                 stage_metrics["self_anchor_kl_base_to_p"] = cur_sa_kl
-                stage_metrics["tmsc_mu_marg"] = float(mu_marg)
+                stage_metrics["tmsc_mu_secant"] = float(mu_secant)
+                stage_metrics["tmsc_mu_obs"] = float(mu_obs)
                 stage_metrics["tmsc_mu_bar"] = float(tmsc_mu_bar)
             if general_probe_loader is not None:
                 gen_m = evaluate_general_probe(

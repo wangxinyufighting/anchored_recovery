@@ -122,7 +122,7 @@ def parse_args() -> argparse.Namespace:
         "--stage_lr_scale_min",
         type=float,
         default=0.25,
-        help="Minimum peak-LR multiplier when scaling stage LR by realized/baseline arc-length in thermo_equal_kl (1.0 disables scaling)",
+        help="Minimum peak-LR multiplier when scaling stage LR in thermo_equal_kl and tmsc (1.0 disables stage LR scaling)",
     )
     # TMSC (Thermodynamic Marginal-Surplus Continuation) parameters
     parser.add_argument("--self_anchor_samples", type=int, default=128, help="Target number of kept OOD self-anchor dialogues for TMSC")
@@ -337,6 +337,10 @@ def main() -> None:
             )
         if args.tmsc_debt_cap < 1.0:
             raise ValueError(f"--tmsc_debt_cap must be >= 1.0 (got {args.tmsc_debt_cap}).")
+        if not (0.0 < args.stage_lr_scale_min <= 1.0):
+            raise ValueError(
+                f"--stage_lr_scale_min must be in (0, 1] (got {args.stage_lr_scale_min}; use 1.0 to disable stage LR scaling)."
+            )
     if use_dynamic_stage and args.token_alpha_mode != "fixed":
         accelerator.print(
             f"[Warning] stage_alpha_mode='{args.stage_alpha_mode}' is intended with token_alpha_mode='fixed' "
@@ -394,7 +398,7 @@ def main() -> None:
             f"stage_alpha_mode={args.stage_alpha_mode} | base_alpha={stage_alpha:.4f} | ideal_eta={ideal_eta:.4f} | "
             f"global_bs={args.per_device_train_batch_size * args.gradient_accumulation_steps * accelerator.num_processes} | "
             f"student_dtype={args.student_dtype} | amp_dtype={args.torch_dtype} | ref_dtype={args.ref_dtype} | "
-            f"group_by_length={args.group_by_length}"
+            f"lr_scale_min={args.stage_lr_scale_min:g} | group_by_length={args.group_by_length}"
         )
     accelerator.wait_for_everyone()
 
@@ -747,6 +751,7 @@ def main() -> None:
                     logit_chunk_size=args.logit_chunk_size,
                     surplus_eps=args.tmsc_surplus_eps,
                     debt_cap=args.tmsc_debt_cap,
+                    lr_scale_min=args.stage_lr_scale_min,
                 )
                 early_stop_stage = bool(stage_alpha_info["should_stop"])
                 cur_stage_alpha = float(stage_alpha_info["alpha"])

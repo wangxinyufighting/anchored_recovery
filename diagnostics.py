@@ -656,6 +656,25 @@ def solve_stage_alpha_thermo_equal_kl(
             arc_rem = float(arc_grid[k] + w * (arc_grid[k + 1] - arc_grid[k]))
             break
 
+    if a_end <= 1e-4:
+        return {
+            "early_stop": True,
+            "alpha": 0.0,
+            "raw_alpha": 0.0,
+            "a_end": float(a_end),
+            "d_current": float(d_current),
+            "d_target": float(d_target),
+            "arc_rem": 0.0,
+            "arc_total_to_sft": float(arc_total_to_sft),
+            "arc_step_raw": 0.0,
+            "arc_step_target": 0.0,
+            "arc_step_achieved": 0.0,
+            "base_arc_step": float(base_arc_step or 0.0),
+            "debt_capped": False,
+            "clamped": "early_stop",
+            "probe_tokens": total_tokens,
+        }
+
     # Equal arc-length target step with debt cap kappa
     arc_step_raw = arc_rem / float(r_stages)
     if base_arc_step is None or float(base_arc_step) <= 0.0:
@@ -682,13 +701,17 @@ def solve_stage_alpha_thermo_equal_kl(
                 raw_alpha = float(alpha_grid[k] + w * (alpha_grid[k + 1] - alpha_grid[k]))
                 break
 
-    # Clamp alpha to [a_min, a_max]
-    if raw_alpha < a_min:
-        solved_alpha = a_min
-        clamped = "min"
+    # Clamp alpha to [min(a_min, a_end), a_max] without overshooting target endpoint a_end
+    eff_a_min = min(a_min, a_end)
+    if raw_alpha < eff_a_min:
+        solved_alpha = eff_a_min
+        clamped = "a_end" if a_end < a_min else "min"
     elif raw_alpha > a_max:
         solved_alpha = a_max
         clamped = "max"
+    elif raw_alpha > a_end:
+        solved_alpha = a_end
+        clamped = "a_end"
     else:
         solved_alpha = raw_alpha
         clamped = "none"
@@ -969,6 +992,7 @@ def solve_stage_alpha_tmsc(
     logit_chunk_size: int = 512,
     surplus_eps: float = 1e-3,
     debt_cap: float = 1.5,
+    lr_scale_min: float = 0.25,
 ) -> dict[str, Any]:
     """
     Thermodynamic Marginal-Surplus Continuation (TMSC) single-pass stage solver:
@@ -1150,13 +1174,17 @@ def solve_stage_alpha_tmsc(
         debt_capped = raw_delta_eta > cap_val
         target_delta_eta = min(raw_delta_eta, cap_val)
 
-    capped_alpha = target_delta_eta / rem_weight
-    if capped_alpha < a_min:
-        solved_alpha = a_min
-        clamped = "min"
+    capped_alpha = target_delta_eta / rem_weight if debt_capped else raw_alpha
+    eff_a_min = min(a_min, alpha_eq)
+    if capped_alpha < eff_a_min:
+        solved_alpha = eff_a_min
+        clamped = "alpha_eq" if alpha_eq < a_min else "min"
     elif capped_alpha > a_max:
         solved_alpha = a_max
         clamped = "max"
+    elif capped_alpha > alpha_eq:
+        solved_alpha = alpha_eq
+        clamped = "alpha_eq"
     else:
         solved_alpha = capped_alpha
         clamped = "none"
@@ -1164,7 +1192,11 @@ def solve_stage_alpha_tmsc(
     achieved_delta_eta = rem_weight * solved_alpha
     achieved_div = _lin_interp(solved_alpha, alpha_grid, step_div_grid)
     achieved_base_div_delta = max(0.0, _lin_interp(solved_alpha, alpha_grid, base_div_grid) - d_pt_0)
-    lr_scale = min(1.0, max(0.25, achieved_delta_eta / max(eff_delta_eta0, 1e-8)))
+    eff_lr_min = min(max(float(lr_scale_min), 1e-3), 1.0)
+    if eff_lr_min >= 1.0:
+        lr_scale = 1.0
+    else:
+        lr_scale = min(1.0, max(eff_lr_min, achieved_delta_eta / max(eff_delta_eta0, 1e-8)))
 
     return {
         "should_stop": False,

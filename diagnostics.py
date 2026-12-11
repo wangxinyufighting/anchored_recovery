@@ -983,6 +983,7 @@ def solve_stage_alpha_tmsc(
     base_probe_cache: dict[str, Any] | None = None,
     one_minus_cum_eta: float = 1.0,
     delta_eta0: float | None = None,
+    base_step_div0: float | None = None,
     alpha_min: float = 0.02,
     alpha_max: float = 0.98,
     grid_size: int = 32,
@@ -993,17 +994,23 @@ def solve_stage_alpha_tmsc(
     surplus_eps: float = 1e-3,
     debt_cap: float = 1.5,
     lr_scale_min: float = 0.25,
+    step_scale_min: float = 1.0,
+    pacing_mode: str = "geometric",
 ) -> dict[str, Any]:
     """
     Thermodynamic Marginal-Surplus Continuation (TMSC) single-pass stage solver:
     1. Evaluates origin-consistent prospective net continual-learning surplus:
            S_t(alpha) = [L_dom(p_t) - L_dom(q_alpha)] - mu_bar * max(0, D_beta(q_alpha || p_0) - D_beta(p_t || p_0))
        on a hybrid grid 0 = a_0 < ... < a_G = 1, eliminating the (2t + 1) chord-vs-step distortion.
-    2. Locates equilibrium horizon alpha_eq = argmax S_t(alpha) with 3-point parabolic refinement.
-    3. Triggers natural early stopping when max S_t <= surplus_eps or alpha_eq <= 1e-4.
-    4. Paces along the e-geodesic affine parameter (alpha_t = alpha_eq / remaining_stages) to avoid
-       152k-vocab tail-curvature crawling, with global-step debt ceiling kappa * delta_eta0
-       and peak-LR coupling achieved_delta_eta / delta_eta0.
+    2. Locates equilibrium peak alpha_eq_peak = argmax S_t(alpha) with 3-point parabolic refinement
+       and extracts the parsimonious eps-optimal equilibrium alpha_eq = min{a: S_t(a) >= S_max - surplus_eps}.
+    3. Triggers natural early stopping when max S_t <= surplus_eps or alpha_eq_peak <= 1e-4.
+    4. Paces along the multiplicative anchored continuation curve:
+       - 'geometric' (default): alpha_t = 1 - (1 - alpha_eq)^(1 / remaining_stages), matching
+         (1 - eta_{t+1}) = (1 - eta_t)(1 - alpha_t) without early crawling or late cliff-jumping.
+       - 'linear': legacy uniform-eta pacing alpha_t = alpha_eq / remaining_stages.
+    5. Computes Fisher-Rao stage step budget scale sqrt(D_beta(q_{alpha_t} || p_t) / D_step_0)
+       to prevent null-space AdamW over-diffusion in small-step stages while preserving bf16 sparsity.
     """
     ref_model.eval()
     sft_model.eval()
@@ -1111,10 +1118,10 @@ def solve_stage_alpha_tmsc(
         for k in range(g_len)
     ]
 
-    # 4. Equilibrium horizon alpha_eq + 3-point parabolic refinement
+    # 4. Equilibrium horizon alpha_eq_peak + 3-point parabolic refinement + parsimonious eps-equilibrium
     k_best = max(range(g_len), key=lambda k: surplus_grid[k])
     max_surplus = float(surplus_grid[k_best])
-    alpha_eq = float(alpha_grid[k_best])
+    alpha_eq_peak = float(alpha_grid[k_best])
 
     if 0 < k_best < g_len - 1:
         x0, x1, x2 = alpha_grid[k_best - 1], alpha_grid[k_best], alpha_grid[k_best + 1]
@@ -1139,18 +1146,21 @@ def solve_stage_alpha_tmsc(
                 x_v = min(max(x_v, x0), x2)
                 y_v = a_coef * x_v * x_v + b_coef * x_v + c_coef
                 if y_v >= max_surplus:
-                    alpha_eq = float(x_v)
+                    alpha_eq_peak = float(x_v)
                     max_surplus = float(y_v)
 
     # 5. Natural early stopping
-    if max_surplus <= float(surplus_eps) or alpha_eq <= 1e-4:
+    if max_surplus <= float(surplus_eps) or alpha_eq_peak <= 1e-4:
         return {
             "should_stop": True,
             "alpha": 0.0,
             "raw_alpha": 0.0,
             "lr_scale": 0.0,
+            "step_scale": 0.0,
+            "step_div0": float(base_step_div0 or 0.0),
             "delta_eta0": float(delta_eta0 or 0.0),
-            "alpha_eq": float(alpha_eq),
+            "alpha_eq": float(alpha_eq_peak),
+            "alpha_eq_peak": float(alpha_eq_peak),
             "max_surplus": float(max_surplus),
             "d_pt_0": float(d_pt_0),
             "achieved_delta_eta": 0.0,
@@ -1161,8 +1171,34 @@ def solve_stage_alpha_tmsc(
             "probe_tokens": total_tokens,
         }
 
-    # 6. e-Geodesic uniform logit pacing (alpha_t = alpha_eq / remaining_stages) + global-step debt cap & LR scale
-    raw_alpha = alpha_eq / float(r_stages)
+    # Parsimonious eps-optimal equilibrium: smallest alpha <= alpha_eq_peak achieving >= max_surplus - surplus_eps
+    alpha_eq = alpha_eq_peak
+    if float(surplus_eps) > 0.0:
+        target_s = max_surplus - float(surplus_eps)
+        prefix_pts = [(alpha_grid[k], surplus_grid[k]) for k in range(g_len) if alpha_grid[k] < alpha_eq_peak]
+        prefix_pts.append((alpha_eq_peak, max_surplus))
+        for k in range(len(prefix_pts) - 1):
+            x_lo, y_lo = prefix_pts[k]
+            x_hi, y_hi = prefix_pts[k + 1]
+            if y_hi >= target_s:
+                if y_lo >= target_s:
+                    alpha_eq = float(x_lo)
+                else:
+                    w = (target_s - y_lo) / max(y_hi - y_lo, 1e-12)
+                    w = min(max(w, 0.0), 1.0)
+                    alpha_eq = float(x_lo + w * (x_hi - x_lo))
+                break
+        alpha_eq = min(max(alpha_eq, 1e-4), alpha_eq_peak)
+
+    # 6. Continuation pacing (geometric multiplicative contraction vs legacy linear) + global-step debt cap
+    if pacing_mode == "geometric":
+        eff_eq = min(max(alpha_eq, 0.0), 1.0 - 1e-4)
+        raw_alpha = 1.0 - (1.0 - eff_eq) ** (1.0 / float(r_stages))
+    elif pacing_mode == "linear":
+        raw_alpha = alpha_eq / float(r_stages)
+    else:
+        raise ValueError(f"Unsupported tmsc pacing_mode: {pacing_mode}")
+
     raw_delta_eta = rem_weight * raw_alpha
     if delta_eta0 is None or float(delta_eta0) <= 0.0:
         eff_delta_eta0 = raw_delta_eta
@@ -1192,19 +1228,30 @@ def solve_stage_alpha_tmsc(
     achieved_delta_eta = rem_weight * solved_alpha
     achieved_div = _lin_interp(solved_alpha, alpha_grid, step_div_grid)
     achieved_base_div_delta = max(0.0, _lin_interp(solved_alpha, alpha_grid, base_div_grid) - d_pt_0)
+
     eff_lr_min = min(max(float(lr_scale_min), 1e-3), 1.0)
     if eff_lr_min >= 1.0:
         lr_scale = 1.0
     else:
         lr_scale = min(1.0, max(eff_lr_min, achieved_delta_eta / max(eff_delta_eta0, 1e-8)))
 
+    eff_step_div0 = achieved_div if (base_step_div0 is None or float(base_step_div0) <= 0.0) else float(base_step_div0)
+    eff_step_min = min(max(float(step_scale_min), 1e-3), 1.0)
+    if eff_step_min >= 1.0:
+        step_scale = 1.0
+    else:
+        step_scale = min(1.0, max(eff_step_min, math.sqrt(max(achieved_div, 0.0) / max(eff_step_div0, 1e-8))))
+
     return {
         "should_stop": False,
         "alpha": float(solved_alpha),
         "raw_alpha": float(raw_alpha),
         "lr_scale": float(lr_scale),
+        "step_scale": float(step_scale),
+        "step_div0": float(eff_step_div0),
         "delta_eta0": float(eff_delta_eta0),
         "alpha_eq": float(alpha_eq),
+        "alpha_eq_peak": float(alpha_eq_peak),
         "max_surplus": float(max_surplus),
         "d_pt_0": float(d_pt_0),
         "achieved_delta_eta": float(achieved_delta_eta),

@@ -157,8 +157,8 @@ def _chunk_divergence_step(
     ref_h: torch.Tensor,
     ref_weight: torch.Tensor,
     ref_bias: torch.Tensor | None,
-    sft_h: torch.Tensor,
-    sft_weight: torch.Tensor,
+    sft_h: torch.Tensor | None,
+    sft_weight: torch.Tensor | None,
     sft_bias: torch.Tensor | None,
     target_ids: torch.Tensor | None,
     alpha: float,
@@ -180,27 +180,31 @@ def _chunk_divergence_step(
     with torch.no_grad():
         if not torch.is_autocast_enabled() and ref_h.dtype != ref_weight.dtype:
             ref_h = ref_h.to(ref_weight.dtype)
-        if not torch.is_autocast_enabled() and sft_h.dtype != sft_weight.dtype:
-            sft_h = sft_h.to(sft_weight.dtype)
         z_ref = F.linear(ref_h, ref_weight, ref_bias).float() / temperature
-        z_sft = F.linear(sft_h, sft_weight, sft_bias).float() / temperature
-        alpha_eff: float | torch.Tensor = (
-            alpha
-            if token_alpha_mode == "fixed"
-            else compute_token_alpha(
-                z_ref,
-                z_sft,
-                alpha=alpha,
-                token_alpha_mode=token_alpha_mode,
-                token_alpha_min=token_alpha_min,
-                token_alpha_max=token_alpha_max,
-                token_alpha_tau=token_alpha_tau,
-                target_ids=target_ids,
-                token_kl_delta=token_kl_delta,
+        if sft_h is None or sft_weight is None or (token_alpha_mode == "fixed" and alpha <= 0.0):
+            log_q = F.log_softmax(z_ref, dim=-1)
+            del z_ref
+        else:
+            if not torch.is_autocast_enabled() and sft_h.dtype != sft_weight.dtype:
+                sft_h = sft_h.to(sft_weight.dtype)
+            z_sft = F.linear(sft_h, sft_weight, sft_bias).float() / temperature
+            alpha_eff: float | torch.Tensor = (
+                alpha
+                if token_alpha_mode == "fixed"
+                else compute_token_alpha(
+                    z_ref,
+                    z_sft,
+                    alpha=alpha,
+                    token_alpha_mode=token_alpha_mode,
+                    token_alpha_min=token_alpha_min,
+                    token_alpha_max=token_alpha_max,
+                    token_alpha_tau=token_alpha_tau,
+                    target_ids=target_ids,
+                    token_kl_delta=token_kl_delta,
+                )
             )
-        )
-        log_q = _compute_anchor_log_probs(z_ref, z_sft, alpha=alpha_eff, interp_space=interp_space)
-        del z_ref, z_sft
+            log_q = _compute_anchor_log_probs(z_ref, z_sft, alpha=alpha_eff, interp_space=interp_space)
+            del z_ref, z_sft
 
     return compute_token_divergence_beta(log_p, log_q, beta=beta, clamp_min=False).sum()
 
@@ -241,8 +245,8 @@ class AnchoredStudentWrapper(nn.Module):
         valid_ref_h: torch.Tensor,
         ref_weight: torch.Tensor,
         ref_bias: torch.Tensor | None,
-        valid_sft_h: torch.Tensor,
-        sft_weight: torch.Tensor,
+        valid_sft_h: torch.Tensor | None,
+        sft_weight: torch.Tensor | None,
         sft_bias: torch.Tensor | None,
         alpha: float,
         beta: float = 0.0,
@@ -273,7 +277,7 @@ class AnchoredStudentWrapper(nn.Module):
             c_end = min(c_start + logit_chunk_size, n_valid)
             s_h_c = valid_s_h[c_start:c_end]
             r_h_c = valid_ref_h[c_start:c_end]
-            t_h_c = valid_sft_h[c_start:c_end]
+            t_h_c = valid_sft_h[c_start:c_end] if valid_sft_h is not None else None
             y_c = valid_targets[c_start:c_end]
 
             if valid_s_h.requires_grad:
@@ -390,6 +394,54 @@ def compute_exact_anchored_loss(
         token_alpha_max=token_alpha_max,
         token_alpha_tau=token_alpha_tau,
         token_kl_delta=token_kl_delta,
+        return_sum=return_sum,
+    )
+    return loss, n_valid
+
+
+def compute_exact_ref_kl_loss(
+    student_model: nn.Module,
+    ref_model: nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    labels: torch.Tensor,
+    beta: float = 0.0,
+    temperature: float = 1.0,
+    logit_chunk_size: int = 512,
+    return_sum: bool = False,
+) -> tuple[torch.Tensor, int]:
+    """
+    Exact full-vocabulary stage-local self-anchor divergence D_beta(p_ref || p_student)
+    (equivalent to alpha=0 Anchored Learning on OOD self-anchor support, skipping SFT forward).
+    Executes through DDP/DeepSpeed-wrapped `AnchoredStudentWrapper` with zero extra VRAM.
+    """
+    shift_labels = labels[:, 1:]
+    valid_mask = shift_labels != -100
+    valid_targets = shift_labels[valid_mask]
+    n_valid = int(valid_targets.numel())
+
+    valid_ref_h, r_w, r_b = extract_frozen_hidden_states(ref_model, input_ids, attention_mask, valid_mask)
+
+    unwrapped = student_model.module if hasattr(student_model, "module") else student_model
+    runner = student_model if isinstance(unwrapped, AnchoredStudentWrapper) else AnchoredStudentWrapper(student_model)
+
+    loss = runner(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        valid_mask=valid_mask,
+        valid_targets=valid_targets,
+        valid_ref_h=valid_ref_h,
+        ref_weight=r_w,
+        ref_bias=r_b,
+        valid_sft_h=None,
+        sft_weight=None,
+        sft_bias=None,
+        alpha=0.0,
+        beta=beta,
+        temperature=temperature,
+        interp_space="logit",
+        logit_chunk_size=logit_chunk_size,
+        token_alpha_mode="fixed",
         return_sum=return_sum,
     )
     return loss, n_valid

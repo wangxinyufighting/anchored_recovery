@@ -34,7 +34,7 @@ from diagnostics import (
     solve_stage_alpha_thermo_equal_kl,
     solve_stage_alpha_tmsc,
 )
-from losses import AnchoredStudentWrapper, compute_exact_anchored_loss
+from losses import AnchoredStudentWrapper, compute_exact_anchored_loss, compute_exact_ref_kl_loss
 
 
 def parse_args() -> argparse.Namespace:
@@ -124,9 +124,40 @@ def parse_args() -> argparse.Namespace:
         default=0.25,
         help="Minimum peak-LR multiplier when scaling stage LR in thermo_equal_kl and tmsc (1.0 disables stage LR scaling)",
     )
+    parser.add_argument(
+        "--stage_step_scale_min",
+        type=float,
+        default=1.0,
+        help="Minimum inner optimizer-step budget multiplier in tmsc scaled by Fisher-Rao sqrt(D_step / D_step_0) (1.0 disables; e.g. 0.35 caps late small-step stages to ~1.4 epochs)",
+    )
     # TMSC (Thermodynamic Marginal-Surplus Continuation) parameters
-    parser.add_argument("--self_anchor_samples", type=int, default=128, help="Target number of kept OOD self-anchor dialogues for TMSC")
+    parser.add_argument(
+        "--tmsc_pacing_mode",
+        type=str,
+        default="geometric",
+        choices=["geometric", "linear"],
+        help="TMSC continuation pacing: geometric (1-(1-alpha_eq)^(1/R), default) or linear (alpha_eq/R, legacy)",
+    )
+    parser.add_argument("--self_anchor_samples", type=int, default=128, help="Target number of kept held-out OOD self-anchor probe dialogues for TMSC")
     parser.add_argument("--self_anchor_trim_ratio", type=float, default=0.10, help="Top fraction of SFT-divergent self-anchor dialogues to drop at Stage 0")
+    parser.add_argument(
+        "--self_anchor_reg_weight",
+        type=float,
+        default=0.0,
+        help="Weight lambda_sa for stage-local self-anchor tangent-space KL regularization KL(p_t || p_theta) on a disjoint synthesized self-anchor split (0.0 disables)",
+    )
+    parser.add_argument(
+        "--self_anchor_reg_samples",
+        type=int,
+        default=256,
+        help="Number of disjoint kept self-anchor dialogues reserved for training regularization when --self_anchor_reg_weight > 0",
+    )
+    parser.add_argument(
+        "--self_anchor_reg_batch_size",
+        type=int,
+        default=2,
+        help="Per-device batch size for the self-anchor regularization microbatch executed once per optimizer step",
+    )
     parser.add_argument("--tmsc_ema_rho", type=float, default=0.5, help="EMA update rate rho for cross-domain interference susceptibility mu_bar")
     parser.add_argument("--tmsc_surplus_eps", type=float, default=1e-3, help="Early-stop threshold eps_surplus (nats/token) on max net continual-learning surplus")
     parser.add_argument("--tmsc_debt_cap", type=float, default=1.5, help="Debt-dump ceiling kappa limiting per-stage global e-geodesic step <= kappa * Delta eta_0 in TMSC")
@@ -307,6 +338,17 @@ def main() -> None:
     use_thermo_equal_kl_stage = args.mode == "anchored" and args.stage_alpha_mode == "thermo_equal_kl"
     use_uniform_eta_stage = args.mode == "anchored" and args.stage_alpha_mode == "uniform_eta"
     use_tmsc_stage = args.mode == "anchored" and args.stage_alpha_mode == "tmsc"
+    use_sa_reg = args.self_anchor_reg_weight > 0.0
+    if args.self_anchor_reg_weight < 0.0:
+        raise ValueError(f"--self_anchor_reg_weight must be >= 0 (got {args.self_anchor_reg_weight}).")
+    if use_sa_reg and args.self_anchor_reg_samples <= 0:
+        raise ValueError(f"--self_anchor_reg_samples must be > 0 when --self_anchor_reg_weight > 0.")
+    if use_sa_reg and args.self_anchor_reg_batch_size <= 0:
+        raise ValueError(f"--self_anchor_reg_batch_size must be > 0 when --self_anchor_reg_weight > 0.")
+    if not (0.0 < args.stage_step_scale_min <= 1.0):
+        raise ValueError(
+            f"--stage_step_scale_min must be in (0, 1] (got {args.stage_step_scale_min}; use 1.0 to disable)."
+        )
     use_dynamic_stage = (
         use_equal_kl_stage
         or use_cosine_decay_stage
@@ -368,6 +410,12 @@ def main() -> None:
         extra_tag += "+excess_prob"
     if args.attn_lr_ratio != 1.0:
         extra_tag += f"+attnlr{args.attn_lr_ratio:g}"
+    if use_tmsc_stage and args.tmsc_pacing_mode != "linear":
+        extra_tag += f"+{args.tmsc_pacing_mode}"
+    if args.stage_step_scale_min < 1.0:
+        extra_tag += f"+smin{args.stage_step_scale_min:g}"
+    if use_sa_reg:
+        extra_tag += f"+sareg{args.self_anchor_reg_weight:g}"
     if use_tmsc_stage:
         run_name = f"{args.exp_name}+{args.mode}+T{eff_stages}xK{eff_epochs}+tmsc_sa{args.self_anchor_samples}{extra_tag}+{run_ts}"
     elif use_dynamic_stage:
@@ -398,7 +446,8 @@ def main() -> None:
             f"stage_alpha_mode={args.stage_alpha_mode} | base_alpha={stage_alpha:.4f} | ideal_eta={ideal_eta:.4f} | "
             f"global_bs={args.per_device_train_batch_size * args.gradient_accumulation_steps * accelerator.num_processes} | "
             f"student_dtype={args.student_dtype} | amp_dtype={args.torch_dtype} | ref_dtype={args.ref_dtype} | "
-            f"lr_scale_min={args.stage_lr_scale_min:g} | group_by_length={args.group_by_length}"
+            f"lr_scale_min={args.stage_lr_scale_min:g} | step_scale_min={args.stage_step_scale_min:g} | "
+            f"sa_reg={args.self_anchor_reg_weight:g} | group_by_length={args.group_by_length}"
         )
     accelerator.wait_for_everyone()
 
@@ -449,27 +498,34 @@ def main() -> None:
     base_cpu_state = {k: v.detach().cpu().clone() for k, v in ref_model.state_dict().items()}
     current_student_cpu_state: dict[str, torch.Tensor] | None = None
 
-    # 3a. TMSC Startup: rank-sharded base self-anchor synthesis (zero external general data)
+    # 3a. Startup self-anchor synthesis (zero external general data; used by TMSC probe and/or self-anchor reg)
     self_anchor_loader: DataLoader | None = None
+    sa_reg_records: list[dict[str, list[int]]] = []
     tmsc_base_cache: dict[str, Any] | None = None
     tmsc_mu_bar: float = 0.0
     tmsc_tau_dom: float = 0.5
     tmsc_prev_sa_kl: float = 0.0
     tmsc_prev_dom_base_div: float = 0.0
     tmsc_delta_eta0: float | None = None
+    tmsc_step_div0: float | None = None
+    need_self_anchor = use_tmsc_stage or use_sa_reg
     raw_self_anchor_samples: list[dict[str, Any]] = []
-    if use_tmsc_stage:
+    if need_self_anchor:
         keep_frac = max(1.0 - float(args.self_anchor_trim_ratio), 0.1)
-        target_raw_sa = max(int(math.ceil(args.self_anchor_samples / keep_frac)), args.self_anchor_samples)
+        need_kept = (args.self_anchor_samples if use_tmsc_stage else 0) + (args.self_anchor_reg_samples if use_sa_reg else 0)
+        target_raw_sa = max(int(math.ceil(need_kept / keep_frac)), need_kept)
+        top_k_sa = max(512, int(math.ceil(target_raw_sa * 1.5)))
         accelerator.print(
-            f"[TMSC Startup] Synthesizing {target_raw_sa} raw self-anchor dialogues from p_base "
-            f"(rank-sharded across {accelerator.num_processes} GPU(s), trim_ratio={args.self_anchor_trim_ratio:.2f})..."
+            f"[Self-Anchor Startup] Synthesizing {target_raw_sa} raw self-anchor dialogues from p_base "
+            f"(rank-sharded across {accelerator.num_processes} GPU(s), trim_ratio={args.self_anchor_trim_ratio:.2f}, "
+            f"probe={args.self_anchor_samples if use_tmsc_stage else 0}, reg={args.self_anchor_reg_samples if use_sa_reg else 0})..."
         )
         raw_self_anchor_samples = synthesize_base_self_anchor_probe(
             base_model=ref_model,
             tokenizer=tokenizer,
             device=device,
             target_raw_samples=target_raw_sa,
+            top_k_starters=top_k_sa,
             max_length=args.max_length,
             seed=args.seed,
             rank=accelerator.process_index,
@@ -478,8 +534,8 @@ def main() -> None:
         accelerator.wait_for_everyone()
         if not raw_self_anchor_samples:
             raise RuntimeError(
-                "TMSC self-anchor synthesis produced no valid samples; "
-                "refusing to continue with mu_bar=0."
+                "Self-anchor synthesis produced no valid samples; "
+                "refusing to continue."
             )
 
     # 3. Pre-training baseline probe (Base & SFT endpoints on domain + general + TMSC Stage-0 calibration)
@@ -501,7 +557,7 @@ def main() -> None:
         baseline_record["base_D0_kl_to_sft"] = base_dom["domain_D_kl_p_to_sft"]
         baseline_record["base_domain_nll"] = base_dom["domain_nll"]
 
-        if use_tmsc_stage:
+        if need_self_anchor:
             kept_sa_samples, sa_filter_info = filter_ood_self_anchor_samples(
                 base_model=ref_model,
                 sft_model=sft_model,
@@ -516,33 +572,64 @@ def main() -> None:
             if not kept_sa_samples or sa_filter_info["self_anchor_tokens"] <= 0:
                 sa_valid_flag = 0
             else:
-                kept_keys = {
+                # Stratified disjoint split into held-out TMSC probe vs training self-anchor reg set
+                total_kept = len(kept_sa_samples)
+                if use_tmsc_stage and use_sa_reg:
+                    n_probe = min(args.self_anchor_samples, max(1, total_kept // 2))
+                    if n_probe >= total_kept:
+                        probe_idx_set = set(range(total_kept))
+                    elif n_probe == 1:
+                        probe_idx_set = {total_kept // 2}
+                    else:
+                        probe_idx_set = {
+                            int(round(i * (total_kept - 1) / (n_probe - 1))) for i in range(n_probe)
+                        }
+                    kept_probe_samples = [kept_sa_samples[i] for i in range(total_kept) if i in probe_idx_set]
+                    kept_reg_samples = [kept_sa_samples[i] for i in range(total_kept) if i not in probe_idx_set]
+                    if not kept_reg_samples:
+                        sa_valid_flag = 0
+                elif use_tmsc_stage:
+                    kept_probe_samples = kept_sa_samples
+                    kept_reg_samples = []
+                else:
+                    kept_probe_samples = []
+                    kept_reg_samples = kept_sa_samples
+
+            if sa_valid_flag == 1:
+                probe_keys = {
                     (s.get("starter_token_id"), len(s["input_ids"]), s["messages"][0]["content"])
-                    for s in kept_sa_samples
+                    for s in kept_probe_samples
+                }
+                reg_keys = {
+                    (s.get("starter_token_id"), len(s["input_ids"]), s["messages"][0]["content"])
+                    for s in kept_reg_samples
                 }
                 sa_dump_path = os.path.join(run_dir, "self_anchor_probe.jsonl")
                 with open(sa_dump_path, "w", encoding="utf-8") as saf:
-                    for rec in kept_sa_samples:
-                        saf.write(
-                            json.dumps(
-                                {
-                                    "kept": True,
-                                    "starter_token_id": rec.get("starter_token_id"),
-                                    "valid_tokens": rec.get("valid_tokens"),
-                                    "sft_kl_base_to_sft": rec.get("sft_kl_base_to_sft"),
-                                    "messages": rec.get("messages", []),
-                                },
-                                ensure_ascii=False,
+                    for split_name, split_list in (("probe", kept_probe_samples), ("reg", kept_reg_samples)):
+                        for rec in split_list:
+                            saf.write(
+                                json.dumps(
+                                    {
+                                        "kept": True,
+                                        "split": split_name,
+                                        "starter_token_id": rec.get("starter_token_id"),
+                                        "valid_tokens": rec.get("valid_tokens"),
+                                        "sft_kl_base_to_sft": rec.get("sft_kl_base_to_sft"),
+                                        "messages": rec.get("messages", []),
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
                             )
-                            + "\n"
-                        )
                     for rec in raw_self_anchor_samples:
                         key = (rec.get("starter_token_id"), len(rec["input_ids"]), rec["messages"][0]["content"])
-                        if key not in kept_keys:
+                        if key not in probe_keys and key not in reg_keys:
                             saf.write(
                                 json.dumps(
                                     {
                                         "kept": False,
+                                        "split": "dropped",
                                         "starter_token_id": rec.get("starter_token_id"),
                                         "messages": rec.get("messages", []),
                                     },
@@ -550,34 +637,57 @@ def main() -> None:
                                 )
                                 + "\n"
                             )
-                self_anchor_ds = ListTokenDataset(kept_sa_samples)
-                self_anchor_loader = DataLoader(
-                    self_anchor_ds, batch_size=args.probe_batch_size, shuffle=False, collate_fn=collator
-                )
-                tmsc_calib, tmsc_base_cache = calibrate_tmsc_stage0(
-                    base_model=ref_model,
-                    sft_model=sft_model,
-                    domain_probe_loader=domain_probe_loader,
-                    device=device,
-                    sft_self_anchor_kl=sa_filter_info["sft_self_anchor_kl"],
-                    beta=args.beta,
-                    temperature=args.temperature,
-                    logit_chunk_size=args.logit_chunk_size,
-                )
-                tmsc_mu_bar = float(tmsc_calib["mu_0"])
-                tmsc_tau_dom = float(tmsc_calib["tau_dom"])
-                tmsc_prev_sa_kl = 0.0
-                tmsc_prev_dom_base_div = 0.0
-                tmsc_delta_eta0 = None
-                baseline_record.update(sa_filter_info)
-                baseline_record.update({f"tmsc_{k}": v for k, v in tmsc_calib.items()})
-                accelerator.print(
-                    f"[TMSC Stage-0 Calibration] kept={sa_filter_info['self_anchor_kept_seqs']}/{len(raw_self_anchor_samples)} "
-                    f"(tokens={sa_filter_info['self_anchor_tokens']}) | "
-                    f"sft_sa_kl={sa_filter_info['sft_self_anchor_kl']:.6f} | "
-                    f"d_dom_sft={tmsc_calib['d_dom_sft_beta']:.6f} | "
-                    f"tau_dom={tmsc_tau_dom:.4f} | mu_0={tmsc_mu_bar:.6f}"
-                )
+
+                if use_sa_reg:
+                    sa_reg_records = [
+                        {"input_ids": r["input_ids"], "labels": r["labels"]} for r in kept_reg_samples
+                    ]
+                    baseline_record["self_anchor_reg_seqs"] = len(sa_reg_records)
+                    baseline_record["self_anchor_reg_tokens"] = int(
+                        sum(int(r.get("valid_tokens", 0)) for r in kept_reg_samples)
+                    )
+
+                if use_tmsc_stage:
+                    # Recompute exact token-weighted sft_self_anchor_kl strictly on the held-out probe split
+                    probe_toks = sum(int(r.get("valid_tokens", 0)) for r in kept_probe_samples)
+                    probe_kl_sum = sum(
+                        int(r.get("valid_tokens", 0)) * float(r.get("sft_kl_base_to_sft", 0.0))
+                        for r in kept_probe_samples
+                    )
+                    probe_sft_sa_kl = probe_kl_sum / max(probe_toks, 1)
+                    sa_filter_info["sft_self_anchor_kl"] = float(probe_sft_sa_kl)
+                    sa_filter_info["self_anchor_kept_seqs"] = len(kept_probe_samples)
+                    sa_filter_info["self_anchor_tokens"] = int(probe_toks)
+
+                    self_anchor_ds = ListTokenDataset(kept_probe_samples)
+                    self_anchor_loader = DataLoader(
+                        self_anchor_ds, batch_size=args.probe_batch_size, shuffle=False, collate_fn=collator
+                    )
+                    tmsc_calib, tmsc_base_cache = calibrate_tmsc_stage0(
+                        base_model=ref_model,
+                        sft_model=sft_model,
+                        domain_probe_loader=domain_probe_loader,
+                        device=device,
+                        sft_self_anchor_kl=sa_filter_info["sft_self_anchor_kl"],
+                        beta=args.beta,
+                        temperature=args.temperature,
+                        logit_chunk_size=args.logit_chunk_size,
+                    )
+                    tmsc_mu_bar = float(tmsc_calib["mu_0"])
+                    tmsc_tau_dom = float(tmsc_calib["tau_dom"])
+                    tmsc_prev_sa_kl = 0.0
+                    tmsc_prev_dom_base_div = 0.0
+                    tmsc_delta_eta0 = None
+                    tmsc_step_div0 = None
+                    baseline_record.update(sa_filter_info)
+                    baseline_record.update({f"tmsc_{k}": v for k, v in tmsc_calib.items()})
+                    accelerator.print(
+                        f"[TMSC Stage-0 Calibration] probe_kept={sa_filter_info['self_anchor_kept_seqs']} "
+                        f"(tokens={sa_filter_info['self_anchor_tokens']}) | reg_kept={len(sa_reg_records)} | "
+                        f"sft_sa_kl={sa_filter_info['sft_self_anchor_kl']:.6f} | "
+                        f"d_dom_sft={tmsc_calib['d_dom_sft_beta']:.6f} | "
+                        f"tau_dom={tmsc_tau_dom:.4f} | mu_0={tmsc_mu_bar:.6f}"
+                    )
 
         if sa_valid_flag == 1:
             if general_probe_loader is not None:
@@ -594,16 +704,21 @@ def main() -> None:
                 mf.write(json.dumps(baseline_record) + "\n")
             accelerator.print(f"[Baseline Probe] {json.dumps(baseline_record)}")
     del raw_self_anchor_samples
-    if use_tmsc_stage:
+    if need_self_anchor:
         if accelerator.num_processes > 1:
             sa_flag_buf = torch.tensor([sa_valid_flag], device=device, dtype=torch.int64)
             dist.broadcast(sa_flag_buf, src=0)
             sa_valid_flag = int(sa_flag_buf[0].item())
         if sa_valid_flag == 0:
             raise RuntimeError(
-                "TMSC self-anchor synthesis produced no valid samples; "
-                "refusing to continue with mu_bar=0."
+                "Self-anchor synthesis produced no valid samples; "
+                "refusing to continue."
             )
+        if use_sa_reg and accelerator.num_processes > 1:
+            reg_obj = [sa_reg_records if accelerator.is_main_process else None]
+            dist.broadcast_object_list(reg_obj, src=0)
+            sa_reg_records = reg_obj[0] or []
+    sa_reg_dataset = ListTokenDataset(sa_reg_records) if (use_sa_reg and sa_reg_records) else None
     accelerator.wait_for_everyone()
 
     # 3b. Stage-0 one-time calibration for Closed-Loop Thermodynamic Equal-KL (`thermo_equal_kl`)
@@ -649,6 +764,7 @@ def main() -> None:
     for stage_t in range(eff_stages):
         stage_alpha_info: dict[str, Any] | None = None
         stage_lr_mult = 1.0
+        stage_step_scale = 1.0
         early_stop_stage = False
 
         if use_equal_kl_stage:
@@ -742,6 +858,7 @@ def main() -> None:
                     base_probe_cache=tmsc_base_cache,
                     one_minus_cum_eta=one_minus_cum_eta,
                     delta_eta0=tmsc_delta_eta0,
+                    base_step_div0=tmsc_step_div0,
                     alpha_min=args.tmsc_alpha_min,
                     alpha_max=args.tmsc_alpha_max,
                     grid_size=max(args.stage_alpha_grid_size, 32),
@@ -752,24 +869,32 @@ def main() -> None:
                     surplus_eps=args.tmsc_surplus_eps,
                     debt_cap=args.tmsc_debt_cap,
                     lr_scale_min=args.stage_lr_scale_min,
+                    step_scale_min=args.stage_step_scale_min,
+                    pacing_mode=args.tmsc_pacing_mode,
                 )
                 early_stop_stage = bool(stage_alpha_info["should_stop"])
                 cur_stage_alpha = float(stage_alpha_info["alpha"])
                 stage_lr_mult = float(stage_alpha_info["lr_scale"])
+                stage_step_scale = float(stage_alpha_info["step_scale"])
                 if float(stage_alpha_info["delta_eta0"]) > 0.0:
                     tmsc_delta_eta0 = float(stage_alpha_info["delta_eta0"])
+                if float(stage_alpha_info["step_div0"]) > 0.0:
+                    tmsc_step_div0 = float(stage_alpha_info["step_div0"])
                 tmsc_alpha_eq = float(stage_alpha_info["alpha_eq"])
                 tmsc_max_surplus = float(stage_alpha_info["max_surplus"])
             else:
                 cur_stage_alpha = 0.0
                 stage_lr_mult = 1.0
+                stage_step_scale = 1.0
             if accelerator.num_processes > 1:
                 sync_buf = torch.tensor(
                     [
                         1.0 if early_stop_stage else 0.0,
                         cur_stage_alpha,
                         stage_lr_mult,
+                        stage_step_scale,
                         float(tmsc_delta_eta0 or 0.0),
+                        float(tmsc_step_div0 or 0.0),
                         tmsc_alpha_eq,
                         tmsc_max_surplus,
                     ],
@@ -780,9 +905,11 @@ def main() -> None:
                 early_stop_stage = bool(sync_buf[0].item() > 0.5)
                 cur_stage_alpha = float(sync_buf[1].item())
                 stage_lr_mult = float(sync_buf[2].item())
-                tmsc_delta_eta0 = float(sync_buf[3].item()) if sync_buf[3].item() > 0.0 else None
-                tmsc_alpha_eq = float(sync_buf[4].item())
-                tmsc_max_surplus = float(sync_buf[5].item())
+                stage_step_scale = float(sync_buf[3].item())
+                tmsc_delta_eta0 = float(sync_buf[4].item()) if sync_buf[4].item() > 0.0 else None
+                tmsc_step_div0 = float(sync_buf[5].item()) if sync_buf[5].item() > 0.0 else None
+                tmsc_alpha_eq = float(sync_buf[6].item())
+                tmsc_max_surplus = float(sync_buf[7].item())
         elif use_uniform_eta_stage:
             eta_star = min(max(float(args.thermo_target_eta), 1e-4), 1.0 - 1e-4)
             delta_eta = eta_star / float(max(eff_stages, 1))
@@ -870,11 +997,15 @@ def main() -> None:
             )
         elif use_tmsc_stage and accelerator.is_main_process and stage_alpha_info is not None:
             accelerator.print(
-                f"[Stage {stage_t} TMSC Solver] alpha_t={cur_stage_alpha:.4f} (raw={stage_alpha_info['raw_alpha']:.4f}) | "
-                f"alpha_eq={stage_alpha_info['alpha_eq']:.4f} | max_surplus={stage_alpha_info['max_surplus']:.6f} | "
+                f"[Stage {stage_t} TMSC Solver] mode={args.tmsc_pacing_mode} | "
+                f"alpha_t={cur_stage_alpha:.4f} (raw={stage_alpha_info['raw_alpha']:.4f}) | "
+                f"alpha_eq={stage_alpha_info['alpha_eq']:.4f} (peak={stage_alpha_info['alpha_eq_peak']:.4f}) | "
+                f"max_surplus={stage_alpha_info['max_surplus']:.6f} | "
                 f"mu_bar={tmsc_mu_bar:.6f} | d_pt_0={stage_alpha_info['d_pt_0']:.4f} | "
                 f"d_eta={stage_alpha_info['achieved_delta_eta']:.4f} (d_eta0={stage_alpha_info['delta_eta0']:.4f}, debt_cap={stage_alpha_info['debt_capped']}) | "
-                f"lr_scale={stage_lr_mult:.3f} | clamped={stage_alpha_info['clamped']} | probe_tokens={stage_alpha_info['probe_tokens']}"
+                f"step_div={stage_alpha_info['achieved_div']:.4f} (div0={stage_alpha_info['step_div0']:.4f}) | "
+                f"lr_scale={stage_lr_mult:.3f} | step_scale={stage_step_scale:.3f} | "
+                f"clamped={stage_alpha_info['clamped']} | probe_tokens={stage_alpha_info['probe_tokens']}"
             )
 
         # Build fresh student model in student_dtype (default fp32 master weights) initialized from previous stage
@@ -943,8 +1074,14 @@ def main() -> None:
         ref_model.to(device)
         sft_model.to(device)
         steps_per_epoch = math.ceil(len(train_loader) / args.gradient_accumulation_steps)
-        total_opt_steps = max(steps_per_epoch * eff_epochs, 1)
+        full_stage_opt_steps = max(steps_per_epoch * eff_epochs, 1)
+        total_opt_steps = max(1, int(round(full_stage_opt_steps * stage_step_scale)))
         warmup_steps = int(total_opt_steps * args.warmup_ratio)
+        if stage_step_scale < 1.0:
+            accelerator.print(
+                f"[Stage {stage_t} Step Budget] step_scale={stage_step_scale:.3f} -> "
+                f"{total_opt_steps}/{full_stage_opt_steps} opt steps (~{total_opt_steps / max(steps_per_epoch, 1):.2f}/{eff_epochs} epochs)"
+            )
         base_optimizer = optimizer
         while not isinstance(base_optimizer, torch.optim.Optimizer) and hasattr(base_optimizer, "optimizer"):
             base_optimizer = base_optimizer.optimizer
@@ -952,20 +1089,57 @@ def main() -> None:
             base_optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_opt_steps
         )
 
+        # Optional cyclic rank-sharded iterator for stage-local self-anchor tangent-space regularization
+        is_deepspeed = accelerator.state.deepspeed_plugin is not None
+        sa_iter = None
+        if use_sa_reg and sa_reg_dataset is not None:
+            sa_sampler = DistributedSampler(
+                sa_reg_dataset,
+                num_replicas=accelerator.num_processes,
+                rank=accelerator.process_index,
+                shuffle=True,
+                seed=args.seed + stage_t * 1000 + 7,
+                drop_last=False,
+            )
+            sa_reg_loader = DataLoader(
+                sa_reg_dataset,
+                batch_size=args.self_anchor_reg_batch_size,
+                sampler=sa_sampler,
+                collate_fn=collator,
+                num_workers=0,
+                pin_memory=True,
+            )
+
+            def _cycle_sa_loader(loader: DataLoader, smp: DistributedSampler):
+                sa_ep = 0
+                while True:
+                    smp.set_epoch(sa_ep)
+                    for b in loader:
+                        yield b
+                    sa_ep += 1
+
+            sa_iter = _cycle_sa_loader(sa_reg_loader, sa_sampler)
+
         global_step = 0
         running_loss_sum = 0.0
         running_tokens = 0
+        running_sa_loss_sum = 0.0
+        running_sa_tokens = 0
         grad_accum = args.gradient_accumulation_steps
 
         for epoch in range(eff_epochs):
+            if global_step >= total_opt_steps:
+                break
             sampler.set_epoch(epoch)
+            rem_opt = max(total_opt_steps - global_step, 1)
+            epoch_pbar_total = min(len(train_loader), rem_opt * grad_accum)
             pbar = tqdm(
-                total=len(train_loader),
+                total=epoch_pbar_total,
                 desc=f"Stage {stage_t} Epoch {epoch + 1}/{eff_epochs}",
                 disable=not accelerator.is_main_process,
             )
             loader_iter = iter(train_loader)
-            while True:
+            while global_step < total_opt_steps:
                 window: list[dict[str, torch.Tensor]] = []
                 for _ in range(grad_accum):
                     try:
@@ -993,32 +1167,113 @@ def main() -> None:
                     labels = batch["labels"].to(device, non_blocking=True)
 
                     with accelerator.accumulate(student_wrapper):
-                        with accelerator.autocast():
-                            loss_sum, n_valid = compute_exact_anchored_loss(
-                                student_model=student_wrapper,
-                                ref_model=ref_model,
-                                sft_model=sft_model,
-                                input_ids=input_ids,
-                                attention_mask=attention_mask,
-                                labels=labels,
-                                alpha=cur_stage_alpha,
-                                beta=args.beta,
-                                temperature=args.temperature,
-                                interp_space=args.interp_space,
-                                logit_chunk_size=args.logit_chunk_size,
-                                token_alpha_mode=args.token_alpha_mode,
-                                token_alpha_min=args.token_alpha_min,
-                                token_alpha_max=args.token_alpha_max,
-                                token_alpha_tau=args.token_alpha_tau,
-                                token_kl_delta=args.token_kl_delta,
-                                return_sum=True,
+                        do_sa_now = sa_iter is not None and accelerator.sync_gradients
+                        if do_sa_now and not is_deepspeed:
+                            # Defer DDP allreduce until after self-anchor microbatch so domain activations free first
+                            with accelerator.no_sync(student_wrapper):
+                                with accelerator.autocast():
+                                    loss_sum, n_valid = compute_exact_anchored_loss(
+                                        student_model=student_wrapper,
+                                        ref_model=ref_model,
+                                        sft_model=sft_model,
+                                        input_ids=input_ids,
+                                        attention_mask=attention_mask,
+                                        labels=labels,
+                                        alpha=cur_stage_alpha,
+                                        beta=args.beta,
+                                        temperature=args.temperature,
+                                        interp_space=args.interp_space,
+                                        logit_chunk_size=args.logit_chunk_size,
+                                        token_alpha_mode=args.token_alpha_mode,
+                                        token_alpha_min=args.token_alpha_min,
+                                        token_alpha_max=args.token_alpha_max,
+                                        token_alpha_tau=args.token_alpha_tau,
+                                        token_kl_delta=args.token_kl_delta,
+                                        return_sum=True,
+                                    )
+                                scaled_loss = (
+                                    loss_sum * window_scale
+                                    if window_scale is not None
+                                    else loss_sum / max(n_valid, 1)
+                                )
+                                accelerator.backward(scaled_loss)
+                            loss_val = float(loss_sum.detach().item())
+                            del loss_sum, scaled_loss, input_ids, attention_mask, labels
+                            sa_batch = next(sa_iter)
+                            sa_ids = sa_batch["input_ids"].to(device, non_blocking=True)
+                            sa_mask = sa_batch["attention_mask"].to(device, non_blocking=True)
+                            sa_labels = sa_batch["labels"].to(device, non_blocking=True)
+                            with accelerator.autocast():
+                                sa_loss_sum, sa_n_valid = compute_exact_ref_kl_loss(
+                                    student_model=student_wrapper,
+                                    ref_model=ref_model,
+                                    input_ids=sa_ids,
+                                    attention_mask=sa_mask,
+                                    labels=sa_labels,
+                                    beta=args.beta,
+                                    temperature=args.temperature,
+                                    logit_chunk_size=args.logit_chunk_size,
+                                    return_sum=True,
+                                )
+                            sa_loss_mean = sa_loss_sum / max(sa_n_valid, 1)
+                            scaled_sa_loss = sa_loss_mean * (args.self_anchor_reg_weight * float(grad_accum))
+                            accelerator.backward(scaled_sa_loss)
+                            running_sa_loss_sum += float(sa_loss_sum.detach().item())
+                            running_sa_tokens += sa_n_valid
+                            del sa_loss_sum, sa_loss_mean, scaled_sa_loss, sa_ids, sa_mask, sa_labels, sa_batch
+                        else:
+                            with accelerator.autocast():
+                                loss_sum, n_valid = compute_exact_anchored_loss(
+                                    student_model=student_wrapper,
+                                    ref_model=ref_model,
+                                    sft_model=sft_model,
+                                    input_ids=input_ids,
+                                    attention_mask=attention_mask,
+                                    labels=labels,
+                                    alpha=cur_stage_alpha,
+                                    beta=args.beta,
+                                    temperature=args.temperature,
+                                    interp_space=args.interp_space,
+                                    logit_chunk_size=args.logit_chunk_size,
+                                    token_alpha_mode=args.token_alpha_mode,
+                                    token_alpha_min=args.token_alpha_min,
+                                    token_alpha_max=args.token_alpha_max,
+                                    token_alpha_tau=args.token_alpha_tau,
+                                    token_kl_delta=args.token_kl_delta,
+                                    return_sum=True,
+                                )
+                            scaled_loss = (
+                                loss_sum * window_scale
+                                if window_scale is not None
+                                else loss_sum / max(n_valid, 1)
                             )
-                        scaled_loss = (
-                            loss_sum * window_scale
-                            if window_scale is not None
-                            else loss_sum / max(n_valid, 1)
-                        )
-                        accelerator.backward(scaled_loss)
+                            if do_sa_now and is_deepspeed:
+                                sa_batch = next(sa_iter)
+                                sa_ids = sa_batch["input_ids"].to(device, non_blocking=True)
+                                sa_mask = sa_batch["attention_mask"].to(device, non_blocking=True)
+                                sa_labels = sa_batch["labels"].to(device, non_blocking=True)
+                                with accelerator.autocast():
+                                    sa_loss_sum, sa_n_valid = compute_exact_ref_kl_loss(
+                                        student_model=student_wrapper,
+                                        ref_model=ref_model,
+                                        input_ids=sa_ids,
+                                        attention_mask=sa_mask,
+                                        labels=sa_labels,
+                                        beta=args.beta,
+                                        temperature=args.temperature,
+                                        logit_chunk_size=args.logit_chunk_size,
+                                        return_sum=True,
+                                    )
+                                sa_loss_mean = sa_loss_sum / max(sa_n_valid, 1)
+                                scaled_loss = scaled_loss + sa_loss_mean * (
+                                    args.self_anchor_reg_weight * float(grad_accum)
+                                )
+                                running_sa_loss_sum += float(sa_loss_sum.detach().item())
+                                running_sa_tokens += sa_n_valid
+                                del sa_loss_sum, sa_loss_mean, sa_ids, sa_mask, sa_labels, sa_batch
+                            accelerator.backward(scaled_loss)
+                            loss_val = float(loss_sum.detach().item())
+                            del loss_sum, scaled_loss, input_ids, attention_mask, labels
                         if accelerator.sync_gradients:
                             accelerator.clip_grad_norm_(student_wrapper.parameters(), args.max_grad_norm)
                         optimizer.step()
@@ -1026,17 +1281,21 @@ def main() -> None:
                             lr_scheduler.step()
                         optimizer.zero_grad()
 
-                    running_loss_sum += float(loss_sum.detach().item())
+                    running_loss_sum += loss_val
                     running_tokens += n_valid
-                    # Drop autograd graph (AccumulateGrad -> student params) immediately after step
-                    del loss_sum, scaled_loss, input_ids, attention_mask, labels
                     pbar.update(1)
                     if accelerator.sync_gradients:
                         global_step += 1
                         if accelerator.is_main_process and global_step % args.log_steps == 0:
                             avg_l = running_loss_sum / max(running_tokens, 1)
                             cur_lr = lr_scheduler.get_last_lr()[0]
-                            pbar.set_postfix(loss=f"{avg_l:.4f}", lr=f"{cur_lr:.2e}")
+                            if sa_iter is not None:
+                                avg_sa = running_sa_loss_sum / max(running_sa_tokens, 1)
+                                pbar.set_postfix(loss=f"{avg_l:.4f}", sa=f"{avg_sa:.4f}", lr=f"{cur_lr:.2e}")
+                                running_sa_loss_sum = 0.0
+                                running_sa_tokens = 0
+                            else:
+                                pbar.set_postfix(loss=f"{avg_l:.4f}", lr=f"{cur_lr:.2e}")
                             running_loss_sum = 0.0
                             running_tokens = 0
             pbar.close()
@@ -1053,6 +1312,10 @@ def main() -> None:
                 "stage_alpha": cur_stage_alpha,
                 "cum_eta": cur_cum_eta,
                 "stage_peak_lr": stage_lr,
+                "stage_step_scale": stage_step_scale,
+                "stage_opt_steps": global_step,
+                "stage_full_opt_steps": full_stage_opt_steps,
+                "self_anchor_reg_weight": args.self_anchor_reg_weight,
             }
             if stage_alpha_info is not None:
                 if use_equal_kl_stage:
@@ -1071,9 +1334,13 @@ def main() -> None:
                     stage_metrics["thermo_debt_capped"] = stage_alpha_info["debt_capped"]
                     stage_metrics["stage_alpha_clamped"] = stage_alpha_info["clamped"]
                 elif use_tmsc_stage:
+                    stage_metrics["tmsc_pacing_mode"] = args.tmsc_pacing_mode
                     stage_metrics["tmsc_alpha_eq"] = stage_alpha_info["alpha_eq"]
+                    stage_metrics["tmsc_alpha_eq_peak"] = stage_alpha_info["alpha_eq_peak"]
                     stage_metrics["tmsc_max_surplus"] = stage_alpha_info["max_surplus"]
                     stage_metrics["tmsc_lr_scale"] = stage_alpha_info["lr_scale"]
+                    stage_metrics["tmsc_step_scale"] = stage_alpha_info["step_scale"]
+                    stage_metrics["tmsc_step_div0"] = stage_alpha_info["step_div0"]
                     stage_metrics["tmsc_d_pt_0"] = stage_alpha_info["d_pt_0"]
                     stage_metrics["tmsc_achieved_delta_eta"] = stage_alpha_info["achieved_delta_eta"]
                     stage_metrics["tmsc_delta_eta0"] = stage_alpha_info["delta_eta0"]
@@ -1195,7 +1462,7 @@ def main() -> None:
             b.data = torch.empty(0, dtype=b.dtype)
         del ds_wrapped, student_wrapper, student_model, unwrapped_student, optimizer, base_optimizer, lr_scheduler
         del train_loader, sampler
-        loader_iter = pbar = window = batch = total_window_tokens = window_scale = None
+        loader_iter = pbar = window = batch = total_window_tokens = window_scale = sa_iter = None
         accelerator.free_memory()
         gc.collect()
         if torch.cuda.is_available():

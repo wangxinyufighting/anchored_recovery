@@ -22,6 +22,7 @@ from data import (
     PreTokenizedChatDataset,
     build_stratified_domain_probe,
     synthesize_base_self_anchor_probe,
+    tokenize_messages,
 )
 from diagnostics import (
     calibrate_thermo_equal_kl,
@@ -236,6 +237,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--probe_batch_size", type=int, default=4)
     parser.add_argument("--log_steps", type=int, default=20)
     parser.add_argument("--save_every_stage", action="store_true", help="Save model checkpoint after every stage (in addition to final_model)")
+    parser.add_argument(
+        "--save_dtype",
+        type=str,
+        default="auto",
+        choices=["auto", "bfloat16", "float16", "float32"],
+        help="Dtype used when saving stage/final checkpoints to disk (auto keeps student_dtype; bfloat16 halves disk footprint for fp32 master training)",
+    )
+    parser.add_argument(
+        "--resume_from_dir",
+        type=str,
+        default=None,
+        help="Optional previous anchored run directory containing stage_{resume_stage}/, stage_metrics.jsonl, and optional self_anchor_probe.jsonl",
+    )
+    parser.add_argument(
+        "--resume_stage",
+        type=int,
+        default=-1,
+        help="Last completed stage index in --resume_from_dir (e.g. 8 loads stage_8 as starting student/ref and continues from stage_9)",
+    )
     return parser.parse_args()
 
 
@@ -287,6 +307,28 @@ def load_causal_lm(path: str, dtype: torch.dtype, attn_impl: str) -> torch.nn.Mo
         return AutoModelForCausalLM.from_pretrained(path, torch_dtype=dtype)
 
 
+def save_checkpoint_with_dtype(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    out_dir: str,
+    save_dtype: torch.dtype,
+    student_dtype: torch.dtype,
+) -> None:
+    if save_dtype == student_dtype:
+        model.save_pretrained(out_dir)
+        tokenizer.save_pretrained(out_dir)
+        return
+    save_sd = {k: v.detach().cpu().to(save_dtype) for k, v in model.state_dict().items()}
+    orig_cfg_dtype = getattr(model.config, "torch_dtype", None)
+    try:
+        model.config.torch_dtype = save_dtype
+        model.save_pretrained(out_dir, state_dict=save_sd)
+        tokenizer.save_pretrained(out_dir)
+    finally:
+        model.config.torch_dtype = orig_cfg_dtype
+        del save_sd
+
+
 def resolve_schedule(args: argparse.Namespace) -> tuple[int, int, float, float]:
     """Returns (effective_stages, effective_epochs_per_stage, stage_alpha, ideal_eta)."""
     if args.match_endpoint_eta > 0.0:
@@ -313,6 +355,7 @@ def main() -> None:
     dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
     ref_dtype = dtype_map[args.ref_dtype]
     student_dtype = dtype_map[args.student_dtype]
+    save_dtype = student_dtype if args.save_dtype == "auto" else dtype_map[args.save_dtype]
     mp_map = {"bfloat16": "bf16", "float16": "fp16", "float32": "no"}
 
     accelerator = Accelerator(
@@ -332,6 +375,28 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = True
 
     eff_stages, eff_epochs, stage_alpha, ideal_eta = resolve_schedule(args)
+    start_stage = 0
+    resume_ckpt_dir: str | None = None
+    resume_metrics_path: str | None = None
+    resume_sa_path: str | None = None
+    if args.resume_from_dir is not None:
+        if args.mode != "anchored":
+            raise ValueError(f"--resume_from_dir is only supported in mode='anchored' (got mode='{args.mode}').")
+        if not (0 <= args.resume_stage < eff_stages - 1):
+            raise ValueError(
+                f"--resume_stage must satisfy 0 <= resume_stage < num_stages - 1 "
+                f"(got resume_stage={args.resume_stage}, num_stages={eff_stages})."
+            )
+        resume_ckpt_dir = os.path.join(args.resume_from_dir, f"stage_{args.resume_stage}")
+        resume_metrics_path = os.path.join(args.resume_from_dir, "stage_metrics.jsonl")
+        if not os.path.isdir(resume_ckpt_dir):
+            raise FileNotFoundError(f"Resume checkpoint directory not found: {resume_ckpt_dir}")
+        if not os.path.isfile(resume_metrics_path):
+            raise FileNotFoundError(f"Resume stage_metrics.jsonl not found: {resume_metrics_path}")
+        cand_sa = os.path.join(args.resume_from_dir, "self_anchor_probe.jsonl")
+        if os.path.isfile(cand_sa):
+            resume_sa_path = cand_sa
+        start_stage = args.resume_stage + 1
 
     use_equal_kl_stage = args.mode == "anchored" and args.stage_alpha_mode == "equal_kl"
     use_cosine_decay_stage = args.mode == "anchored" and args.stage_alpha_mode == "cosine_decay"
@@ -416,6 +481,8 @@ def main() -> None:
         extra_tag += f"+smin{args.stage_step_scale_min:g}"
     if use_sa_reg:
         extra_tag += f"+sareg{args.self_anchor_reg_weight:g}"
+    if args.resume_from_dir is not None:
+        extra_tag += f"+res_s{args.resume_stage}"
     if use_tmsc_stage:
         run_name = f"{args.exp_name}+{args.mode}+T{eff_stages}xK{eff_epochs}+tmsc_sa{args.self_anchor_samples}{extra_tag}+{run_ts}"
     elif use_dynamic_stage:
@@ -510,7 +577,7 @@ def main() -> None:
     tmsc_step_div0: float | None = None
     need_self_anchor = use_tmsc_stage or use_sa_reg
     raw_self_anchor_samples: list[dict[str, Any]] = []
-    if need_self_anchor:
+    if need_self_anchor and resume_sa_path is None:
         keep_frac = max(1.0 - float(args.self_anchor_trim_ratio), 0.1)
         need_kept = (args.self_anchor_samples if use_tmsc_stage else 0) + (args.self_anchor_reg_samples if use_sa_reg else 0)
         target_raw_sa = max(int(math.ceil(need_kept / keep_frac)), need_kept)
@@ -558,86 +625,133 @@ def main() -> None:
         baseline_record["base_domain_nll"] = base_dom["domain_nll"]
 
         if need_self_anchor:
-            kept_sa_samples, sa_filter_info = filter_ood_self_anchor_samples(
-                base_model=ref_model,
-                sft_model=sft_model,
-                raw_samples=raw_self_anchor_samples,
-                collator=collator,
-                device=device,
-                trim_ratio=args.self_anchor_trim_ratio,
-                batch_size=args.probe_batch_size,
-                temperature=args.temperature,
-                logit_chunk_size=args.logit_chunk_size,
-            )
-            if not kept_sa_samples or sa_filter_info["self_anchor_tokens"] <= 0:
-                sa_valid_flag = 0
-            else:
-                # Stratified disjoint split into held-out TMSC probe vs training self-anchor reg set
-                total_kept = len(kept_sa_samples)
-                if use_tmsc_stage and use_sa_reg:
-                    n_probe = min(args.self_anchor_samples, max(1, total_kept // 2))
-                    if n_probe >= total_kept:
-                        probe_idx_set = set(range(total_kept))
-                    elif n_probe == 1:
-                        probe_idx_set = {total_kept // 2}
-                    else:
-                        probe_idx_set = {
-                            int(round(i * (total_kept - 1) / (n_probe - 1))) for i in range(n_probe)
-                        }
-                    kept_probe_samples = [kept_sa_samples[i] for i in range(total_kept) if i in probe_idx_set]
-                    kept_reg_samples = [kept_sa_samples[i] for i in range(total_kept) if i not in probe_idx_set]
-                    if not kept_reg_samples:
-                        sa_valid_flag = 0
-                elif use_tmsc_stage:
-                    kept_probe_samples = kept_sa_samples
-                    kept_reg_samples = []
+            kept_probe_samples: list[dict[str, Any]] = []
+            kept_reg_samples: list[dict[str, Any]] = []
+            sa_filter_info: dict[str, Any] = {}
+            if resume_sa_path is not None:
+                accelerator.print(f"[Self-Anchor Resume] Loading locked probe/reg splits from {resume_sa_path}")
+                with open(resume_sa_path, "r", encoding="utf-8") as rsf:
+                    raw_lines = rsf.readlines()
+                for line in raw_lines:
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    if not rec.get("kept", False):
+                        continue
+                    msgs = rec.get("messages", [])
+                    if len(msgs) < 2 or msgs[-1].get("role") != "assistant":
+                        continue
+                    tok = tokenize_messages(msgs, tokenizer=tokenizer, max_length=args.max_length)
+                    n_valid_tok = sum(lbl != -100 for lbl in tok["labels"][1:])
+                    if n_valid_tok <= 0:
+                        continue
+                    item = {
+                        "input_ids": tok["input_ids"],
+                        "labels": tok["labels"],
+                        "messages": msgs,
+                        "starter_token_id": rec.get("starter_token_id"),
+                        "valid_tokens": int(n_valid_tok),
+                        "sft_kl_base_to_sft": float(rec.get("sft_kl_base_to_sft", 0.0)),
+                    }
+                    split_name = rec.get("split", "probe")
+                    if split_name == "probe":
+                        kept_probe_samples.append(item)
+                    elif split_name == "reg":
+                        kept_reg_samples.append(item)
+                if (use_tmsc_stage and not kept_probe_samples) or (use_sa_reg and not kept_reg_samples):
+                    sa_valid_flag = 0
                 else:
-                    kept_probe_samples = []
-                    kept_reg_samples = kept_sa_samples
+                    sa_dump_path = os.path.join(run_dir, "self_anchor_probe.jsonl")
+                    with open(sa_dump_path, "w", encoding="utf-8") as saf:
+                        saf.writelines(raw_lines)
+                    sa_filter_info = {
+                        "sft_self_anchor_kl": 0.0,
+                        "self_anchor_kept_seqs": len(kept_probe_samples),
+                        "self_anchor_tokens": sum(int(r["valid_tokens"]) for r in kept_probe_samples),
+                        "self_anchor_trim_cutoff_kl": 0.0,
+                    }
+            else:
+                kept_sa_samples, sa_filter_info = filter_ood_self_anchor_samples(
+                    base_model=ref_model,
+                    sft_model=sft_model,
+                    raw_samples=raw_self_anchor_samples,
+                    collator=collator,
+                    device=device,
+                    trim_ratio=args.self_anchor_trim_ratio,
+                    batch_size=args.probe_batch_size,
+                    temperature=args.temperature,
+                    logit_chunk_size=args.logit_chunk_size,
+                )
+                if not kept_sa_samples or sa_filter_info["self_anchor_tokens"] <= 0:
+                    sa_valid_flag = 0
+                else:
+                    # Stratified disjoint split into held-out TMSC probe vs training self-anchor reg set
+                    total_kept = len(kept_sa_samples)
+                    if use_tmsc_stage and use_sa_reg:
+                        n_probe = min(args.self_anchor_samples, max(1, total_kept // 2))
+                        if n_probe >= total_kept:
+                            probe_idx_set = set(range(total_kept))
+                        elif n_probe == 1:
+                            probe_idx_set = {total_kept // 2}
+                        else:
+                            probe_idx_set = {
+                                int(round(i * (total_kept - 1) / (n_probe - 1))) for i in range(n_probe)
+                            }
+                        kept_probe_samples = [kept_sa_samples[i] for i in range(total_kept) if i in probe_idx_set]
+                        kept_reg_samples = [kept_sa_samples[i] for i in range(total_kept) if i not in probe_idx_set]
+                        if not kept_reg_samples:
+                            sa_valid_flag = 0
+                    elif use_tmsc_stage:
+                        kept_probe_samples = kept_sa_samples
+                        kept_reg_samples = []
+                    else:
+                        kept_probe_samples = []
+                        kept_reg_samples = kept_sa_samples
+
+                if sa_valid_flag == 1:
+                    probe_keys = {
+                        (s.get("starter_token_id"), len(s["input_ids"]), s["messages"][0]["content"])
+                        for s in kept_probe_samples
+                    }
+                    reg_keys = {
+                        (s.get("starter_token_id"), len(s["input_ids"]), s["messages"][0]["content"])
+                        for s in kept_reg_samples
+                    }
+                    sa_dump_path = os.path.join(run_dir, "self_anchor_probe.jsonl")
+                    with open(sa_dump_path, "w", encoding="utf-8") as saf:
+                        for split_name, split_list in (("probe", kept_probe_samples), ("reg", kept_reg_samples)):
+                            for rec in split_list:
+                                saf.write(
+                                    json.dumps(
+                                        {
+                                            "kept": True,
+                                            "split": split_name,
+                                            "starter_token_id": rec.get("starter_token_id"),
+                                            "valid_tokens": rec.get("valid_tokens"),
+                                            "sft_kl_base_to_sft": rec.get("sft_kl_base_to_sft"),
+                                            "messages": rec.get("messages", []),
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n"
+                                )
+                        for rec in raw_self_anchor_samples:
+                            key = (rec.get("starter_token_id"), len(rec["input_ids"]), rec["messages"][0]["content"])
+                            if key not in probe_keys and key not in reg_keys:
+                                saf.write(
+                                    json.dumps(
+                                        {
+                                            "kept": False,
+                                            "split": "dropped",
+                                            "starter_token_id": rec.get("starter_token_id"),
+                                            "messages": rec.get("messages", []),
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n"
+                                )
 
             if sa_valid_flag == 1:
-                probe_keys = {
-                    (s.get("starter_token_id"), len(s["input_ids"]), s["messages"][0]["content"])
-                    for s in kept_probe_samples
-                }
-                reg_keys = {
-                    (s.get("starter_token_id"), len(s["input_ids"]), s["messages"][0]["content"])
-                    for s in kept_reg_samples
-                }
-                sa_dump_path = os.path.join(run_dir, "self_anchor_probe.jsonl")
-                with open(sa_dump_path, "w", encoding="utf-8") as saf:
-                    for split_name, split_list in (("probe", kept_probe_samples), ("reg", kept_reg_samples)):
-                        for rec in split_list:
-                            saf.write(
-                                json.dumps(
-                                    {
-                                        "kept": True,
-                                        "split": split_name,
-                                        "starter_token_id": rec.get("starter_token_id"),
-                                        "valid_tokens": rec.get("valid_tokens"),
-                                        "sft_kl_base_to_sft": rec.get("sft_kl_base_to_sft"),
-                                        "messages": rec.get("messages", []),
-                                    },
-                                    ensure_ascii=False,
-                                )
-                                + "\n"
-                            )
-                    for rec in raw_self_anchor_samples:
-                        key = (rec.get("starter_token_id"), len(rec["input_ids"]), rec["messages"][0]["content"])
-                        if key not in probe_keys and key not in reg_keys:
-                            saf.write(
-                                json.dumps(
-                                    {
-                                        "kept": False,
-                                        "split": "dropped",
-                                        "starter_token_id": rec.get("starter_token_id"),
-                                        "messages": rec.get("messages", []),
-                                    },
-                                    ensure_ascii=False,
-                                )
-                                + "\n"
-                            )
-
                 if use_sa_reg:
                     sa_reg_records = [
                         {"input_ids": r["input_ids"], "labels": r["labels"]} for r in kept_reg_samples
@@ -761,7 +875,61 @@ def main() -> None:
     one_minus_cum_eta = 1.0
     stage_alpha_history: list[float] = []
 
-    for stage_t in range(eff_stages):
+    if args.resume_from_dir is not None and resume_ckpt_dir is not None and resume_metrics_path is not None:
+        prev_stage_recs: list[dict[str, Any]] = []
+        with open(resume_metrics_path, "r", encoding="utf-8") as rmf:
+            for line in rmf:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                st = rec.get("stage", -1)
+                if isinstance(st, int) and 0 <= st <= args.resume_stage and "stage_alpha" in rec:
+                    prev_stage_recs.append(rec)
+        prev_stage_recs.sort(key=lambda r: r["stage"])
+        last_rec = next((r for r in reversed(prev_stage_recs) if r["stage"] == args.resume_stage), None)
+        if last_rec is None:
+            raise ValueError(f"Could not find stage={args.resume_stage} diagnostics in {resume_metrics_path}")
+        stage_alpha_history = [float(r["stage_alpha"]) for r in prev_stage_recs]
+        one_minus_cum_eta = max(1.0 - float(last_rec["cum_eta"]), 1e-6)
+        if use_tmsc_stage:
+            tmsc_mu_bar = float(last_rec.get("tmsc_mu_bar", tmsc_mu_bar))
+            tmsc_prev_sa_kl = float(last_rec.get("self_anchor_kl_base_to_p", 0.0))
+            tmsc_prev_dom_base_div = float(last_rec.get("domain_div_from_base_beta", 0.0))
+            if last_rec.get("tmsc_delta_eta0"):
+                tmsc_delta_eta0 = float(last_rec["tmsc_delta_eta0"])
+            if last_rec.get("tmsc_step_div0"):
+                tmsc_step_div0 = float(last_rec["tmsc_step_div0"])
+
+        resume_model = load_causal_lm(resume_ckpt_dir, dtype=student_dtype, attn_impl=args.attn_implementation)
+        current_student_cpu_state = {
+            k: v.detach().cpu().to(student_dtype).clone() for k, v in resume_model.state_dict().items()
+        }
+        del resume_model
+        ref_model.load_state_dict(current_student_cpu_state, strict=True)
+
+        if accelerator.is_main_process:
+            resume_meta = {
+                "stage": args.resume_stage,
+                "label": "resume_state",
+                "resume_from_dir": args.resume_from_dir,
+                "resume_ckpt_dir": resume_ckpt_dir,
+                "cum_eta": 1.0 - one_minus_cum_eta,
+                "tmsc_mu_bar": tmsc_mu_bar,
+                "tmsc_prev_sa_kl": tmsc_prev_sa_kl,
+                "tmsc_prev_dom_base_div": tmsc_prev_dom_base_div,
+                "tmsc_delta_eta0": tmsc_delta_eta0,
+                "tmsc_step_div0": tmsc_step_div0,
+            }
+            with open(metrics_file, "a", encoding="utf-8") as mf:
+                mf.write(json.dumps(resume_meta) + "\n")
+            accelerator.print(
+                f"[Resume] Loaded stage_{args.resume_stage} from {resume_ckpt_dir} -> continuing stages {start_stage}..{eff_stages - 1} | "
+                f"cum_eta={1.0 - one_minus_cum_eta:.4f} | mu_bar={tmsc_mu_bar:.6f} | "
+                f"prev_sa_kl={tmsc_prev_sa_kl:.6f} | prev_dom_base_div={tmsc_prev_dom_base_div:.4f}"
+            )
+        accelerator.wait_for_everyone()
+
+    for stage_t in range(start_stage, eff_stages):
         stage_alpha_info: dict[str, Any] | None = None
         stage_lr_mult = 1.0
         stage_step_scale = 1.0
@@ -956,8 +1124,7 @@ def main() -> None:
                 save_model = load_causal_lm(args.student_model_path, dtype=student_dtype, attn_impl=args.attn_implementation)
                 if current_student_cpu_state is not None:
                     save_model.load_state_dict(current_student_cpu_state, strict=True)
-                save_model.save_pretrained(final_dir)
-                tokenizer.save_pretrained(final_dir)
+                save_checkpoint_with_dtype(save_model, tokenizer, final_dir, save_dtype, student_dtype)
                 del save_model
                 alpha_summary = ", ".join(f"Stage {i}={a:.4f}" for i, a in enumerate(stage_alpha_history))
                 accelerator.print(f"[Summary] Per-stage alpha schedule (early stop): {alpha_summary} | final_cum_eta={1.0 - one_minus_cum_eta:.4f}")
@@ -1422,8 +1589,7 @@ def main() -> None:
 
             if args.save_every_stage:
                 stage_ckpt_dir = os.path.join(run_dir, f"stage_{stage_t}")
-                unwrapped_student.save_pretrained(stage_ckpt_dir)
-                tokenizer.save_pretrained(stage_ckpt_dir)
+                save_checkpoint_with_dtype(unwrapped_student, tokenizer, stage_ckpt_dir, save_dtype, student_dtype)
 
         accelerator.wait_for_everyone()
 
@@ -1439,8 +1605,7 @@ def main() -> None:
         # Save final model after last stage
         if stage_t == eff_stages - 1 and accelerator.is_main_process:
             final_dir = os.path.join(run_dir, "final_model")
-            unwrapped_student.save_pretrained(final_dir)
-            tokenizer.save_pretrained(final_dir)
+            save_checkpoint_with_dtype(unwrapped_student, tokenizer, final_dir, save_dtype, student_dtype)
             alpha_summary = ", ".join(f"Stage {i}={a:.4f}" for i, a in enumerate(stage_alpha_history))
             accelerator.print(f"[Summary] Per-stage alpha schedule: {alpha_summary} | final_cum_eta={cur_cum_eta:.4f}")
             accelerator.print(f"[Done] Saved final model to {final_dir}")

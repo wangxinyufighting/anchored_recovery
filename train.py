@@ -164,9 +164,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tmsc_debt_cap", type=float, default=1.5, help="Debt-dump ceiling kappa limiting per-stage global e-geodesic step <= kappa * Delta eta_0 in TMSC")
     parser.add_argument("--tmsc_alpha_min", type=float, default=0.02, help="Lower bound alpha_min for TMSC stage solver")
     parser.add_argument("--tmsc_alpha_max", type=float, default=0.98, help="Upper bound alpha_max for TMSC stage solver")
-    parser.add_argument("--interp_space", type=str, default="logit", choices=["logit", "prob"])
+    parser.add_argument("--interp_space", type=str, default="logit", choices=["logit", "prob", "power"])
+    parser.add_argument("--amid_alpha", type=float, default=0.5, help="Alpha parameter for AMiD power-mean assistant distribution (interp_space='power')")
     parser.add_argument("--beta", type=float, default=0.0, help="0.0=Forward KL, 1.0=Reverse KL, (0,1)=Generalized JSD")
     parser.add_argument("--temperature", type=float, default=1.0, help="Distillation softmax temperature")
+    # Baseline-specific options (Quadrants 2, 3, 4: Post-SFT Base-KL, L2-SP, TAID, AMiD)
+    parser.add_argument("--init_from_teacher", action="store_true", help="Initialize Stage-0 student from --teacher_model_path (for Post-SFT Base-KL recovery)")
+    parser.add_argument("--l2_sp_weight", type=float, default=0.0, help="Explicit L2-SP parameter regularization weight lambda * ||theta - theta_base||_2^2 / 2")
+    parser.add_argument(
+        "--online_kd_mode",
+        type=str,
+        default="none",
+        choices=["none", "taid", "amid"],
+        help="Online assistant distillation baselines: taid (ICLR'25 adaptive logit mix) or amid (ICLR'26 alpha-mixture)",
+    )
+    parser.add_argument("--taid_t_start", type=float, default=0.4, help="Initial interpolation t_0 for TAID / AMiD")
+    parser.add_argument("--taid_t_end", type=float, default=1.0, help="Final interpolation t_end for TAID / AMiD")
+    parser.add_argument("--taid_alpha", type=float, default=5e-4, help="Adaptive step size alpha for TAID t_n momentum update")
+    parser.add_argument("--taid_beta", type=float, default=0.99, help="Momentum coefficient beta for TAID relative progress m_n")
+    parser.add_argument("--save_every_epochs", type=int, default=0, help="If > 0 in oneshot mode, probe & save epoch_{e} checkpoint every K epochs")
     # Token-level adaptive anchoring alpha_t(h)
     parser.add_argument(
         "--token_alpha_mode",
@@ -487,6 +503,14 @@ def main() -> None:
         extra_tag += f"+smin{args.stage_step_scale_min:g}"
     if use_sa_reg:
         extra_tag += f"+sareg{args.self_anchor_reg_weight:g}"
+    if args.init_from_teacher:
+        extra_tag += "+init_sft"
+    if args.l2_sp_weight > 0.0:
+        extra_tag += f"+l2sp{args.l2_sp_weight:g}"
+    if args.online_kd_mode == "taid":
+        extra_tag += f"+taid_{args.taid_t_start:g}to{args.taid_t_end:g}"
+    elif args.online_kd_mode == "amid":
+        extra_tag += f"+amid_a{args.amid_alpha:g}_{args.taid_t_start:g}to{args.taid_t_end:g}"
     if args.resume_from_dir is not None:
         extra_tag += f"+res_s{args.resume_stage}"
     if use_tmsc_stage:
@@ -1182,7 +1206,8 @@ def main() -> None:
             )
 
         # Build fresh student model in student_dtype (default fp32 master weights) initialized from previous stage
-        student_model = load_causal_lm(args.student_model_path, dtype=student_dtype, attn_impl=args.attn_implementation)
+        init_model_path = args.teacher_model_path if (stage_t == 0 and args.init_from_teacher) else args.student_model_path
+        student_model = load_causal_lm(init_model_path, dtype=student_dtype, attn_impl=args.attn_implementation)
         if stage_t > 0 and current_student_cpu_state is not None:
             student_model.load_state_dict(current_student_cpu_state, strict=True)
         student_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -1300,6 +1325,14 @@ def main() -> None:
         running_sa_tokens = 0
         grad_accum = args.gradient_accumulation_steps
 
+        use_student_as_ref = args.online_kd_mode != "none"
+        eff_interp_space = (
+            "logit" if args.online_kd_mode == "taid" else ("power" if args.online_kd_mode == "amid" else args.interp_space)
+        )
+        online_t = float(args.taid_t_start)
+        taid_m = 0.0
+        taid_prev_loss: float | None = None
+
         for epoch in range(eff_epochs):
             if global_step >= total_opt_steps:
                 break
@@ -1334,6 +1367,10 @@ def main() -> None:
                 else:
                     window_scale = None
 
+                step_loss_sum = 0.0
+                step_tokens = 0
+                eff_alpha_now = online_t if use_student_as_ref else cur_stage_alpha
+
                 for batch in window:
                     input_ids = batch["input_ids"].to(device, non_blocking=True)
                     attention_mask = batch["attention_mask"].to(device, non_blocking=True)
@@ -1352,10 +1389,10 @@ def main() -> None:
                                         input_ids=input_ids,
                                         attention_mask=attention_mask,
                                         labels=labels,
-                                        alpha=cur_stage_alpha,
+                                        alpha=eff_alpha_now,
                                         beta=args.beta,
                                         temperature=args.temperature,
-                                        interp_space=args.interp_space,
+                                        interp_space=eff_interp_space,
                                         logit_chunk_size=args.logit_chunk_size,
                                         token_alpha_mode=args.token_alpha_mode,
                                         token_alpha_min=args.token_alpha_min,
@@ -1363,6 +1400,8 @@ def main() -> None:
                                         token_alpha_tau=args.token_alpha_tau,
                                         token_kl_delta=args.token_kl_delta,
                                         return_sum=True,
+                                        use_student_as_ref=use_student_as_ref,
+                                        amid_alpha=args.amid_alpha,
                                     )
                                 scaled_loss = (
                                     loss_sum * window_scale
@@ -1403,10 +1442,10 @@ def main() -> None:
                                     input_ids=input_ids,
                                     attention_mask=attention_mask,
                                     labels=labels,
-                                    alpha=cur_stage_alpha,
+                                    alpha=eff_alpha_now,
                                     beta=args.beta,
                                     temperature=args.temperature,
-                                    interp_space=args.interp_space,
+                                    interp_space=eff_interp_space,
                                     logit_chunk_size=args.logit_chunk_size,
                                     token_alpha_mode=args.token_alpha_mode,
                                     token_alpha_min=args.token_alpha_min,
@@ -1414,6 +1453,8 @@ def main() -> None:
                                     token_alpha_tau=args.token_alpha_tau,
                                     token_kl_delta=args.token_kl_delta,
                                     return_sum=True,
+                                    use_student_as_ref=use_student_as_ref,
+                                    amid_alpha=args.amid_alpha,
                                 )
                             scaled_loss = (
                                 loss_sum * window_scale
@@ -1447,6 +1488,21 @@ def main() -> None:
                             accelerator.backward(scaled_loss)
                             loss_val = float(loss_sum.detach().item())
                             del loss_sum, scaled_loss, input_ids, attention_mask, labels
+                        if accelerator.sync_gradients and args.l2_sp_weight > 0.0:
+                            unw_l2 = accelerator.unwrap_model(student_wrapper).model
+                            ref_p_map = dict(ref_model.named_parameters()) if args.mode in ("oneshot", "static") else None
+                            for pname, param in unw_l2.named_parameters():
+                                if param.grad is None:
+                                    continue
+                                if ref_p_map is not None and pname in ref_p_map:
+                                    base_t = ref_p_map[pname].detach()
+                                    if base_t.dtype != param.dtype:
+                                        base_t = base_t.to(dtype=param.dtype)
+                                elif pname in base_cpu_state:
+                                    base_t = base_cpu_state[pname].to(device=param.device, dtype=param.dtype, non_blocking=True)
+                                else:
+                                    continue
+                                param.grad.add_(param.detach() - base_t, alpha=args.l2_sp_weight)
                         if accelerator.sync_gradients:
                             accelerator.clip_grad_norm_(student_wrapper.parameters(), args.max_grad_norm)
                         optimizer.step()
@@ -1456,9 +1512,28 @@ def main() -> None:
 
                     running_loss_sum += loss_val
                     running_tokens += n_valid
+                    step_loss_sum += loss_val
+                    step_tokens += n_valid
                     pbar.update(1)
                     if accelerator.sync_gradients:
                         global_step += 1
+                        if use_student_as_ref:
+                            step_stats = accelerator.reduce(
+                                torch.tensor([step_loss_sum, float(step_tokens)], device=device, dtype=torch.float64),
+                                reduction="sum",
+                            )
+                            cur_J = float(step_stats[0].item() / max(step_stats[1].item(), 1.0))
+                            delta_n = 1.0 if taid_prev_loss is None else (taid_prev_loss - cur_J) / (taid_prev_loss + 1e-8)
+                            taid_m = args.taid_beta * taid_m + (1.0 - args.taid_beta) * delta_n
+                            sig_m = 1.0 / (1.0 + math.exp(-max(min(taid_m, 40.0), -40.0)))
+                            t_lin = args.taid_t_start + (args.taid_t_end - args.taid_t_start) * min(
+                                1.0, float(global_step) / float(max(total_opt_steps, 1))
+                            )
+                            online_t = min(
+                                args.taid_t_end,
+                                max(t_lin, online_t + args.taid_alpha * sig_m * (1.0 - online_t)),
+                            )
+                            taid_prev_loss = cur_J
                         if accelerator.is_main_process and global_step % args.log_steps == 0:
                             avg_l = running_loss_sum / max(running_tokens, 1)
                             cur_lr = lr_scheduler.get_last_lr()[0]
@@ -1467,11 +1542,64 @@ def main() -> None:
                                 pbar.set_postfix(loss=f"{avg_l:.4f}", sa=f"{avg_sa:.4f}", lr=f"{cur_lr:.2e}")
                                 running_sa_loss_sum = 0.0
                                 running_sa_tokens = 0
+                            elif use_student_as_ref:
+                                pbar.set_postfix(loss=f"{avg_l:.4f}", t=f"{online_t:.3f}", lr=f"{cur_lr:.2e}")
                             else:
                                 pbar.set_postfix(loss=f"{avg_l:.4f}", lr=f"{cur_lr:.2e}")
                             running_loss_sum = 0.0
                             running_tokens = 0
             pbar.close()
+
+            epoch_num = epoch + 1
+            if (
+                args.save_every_epochs > 0
+                and args.mode == "oneshot"
+                and epoch_num % args.save_every_epochs == 0
+                and epoch_num < eff_epochs
+            ):
+                accelerator.wait_for_everyone()
+                if accelerator.is_main_process:
+                    unw_mid = accelerator.unwrap_model(student_wrapper).model
+                    mid_metrics: dict[str, Any] = {
+                        "stage": stage_t,
+                        "epoch": epoch_num,
+                        "label": f"epoch_{epoch_num}",
+                        "mode": args.mode,
+                        "online_kd_mode": args.online_kd_mode,
+                        "stage_alpha": online_t if use_student_as_ref else cur_stage_alpha,
+                        "stage_opt_steps": global_step,
+                    }
+                    mid_dom = evaluate_domain_probe(
+                        student_model=unw_mid,
+                        ref_model=ref_model,
+                        sft_model=sft_model,
+                        probe_loader=domain_probe_loader,
+                        device=device,
+                        alpha=online_t if use_student_as_ref else cur_stage_alpha,
+                        beta=args.beta,
+                        temperature=args.temperature,
+                        interp_space="logit" if eff_interp_space == "power" else eff_interp_space,
+                        logit_chunk_size=args.logit_chunk_size,
+                    )
+                    mid_metrics.update(mid_dom)
+                    mid_metrics.update(compute_parameter_drift(unw_mid, ref_model))
+                    if general_probe_loader is not None:
+                        mid_gen = evaluate_general_probe(
+                            student_model=unw_mid,
+                            base_model=ref_model,
+                            probe_loader=general_probe_loader,
+                            device=device,
+                            temperature=args.temperature,
+                            logit_chunk_size=args.logit_chunk_size,
+                        )
+                        mid_metrics.update(mid_gen)
+                    with open(metrics_file, "a", encoding="utf-8") as mf:
+                        mf.write(json.dumps(mid_metrics) + "\n")
+                    accelerator.print(f"[Epoch {epoch_num} Diagnostics] {json.dumps(mid_metrics)}")
+                    ep_ckpt_dir = os.path.join(run_dir, f"epoch_{epoch_num}")
+                    save_checkpoint_with_dtype(unw_mid, tokenizer, ep_ckpt_dir, save_dtype, student_dtype)
+                    unw_mid.train()
+                accelerator.wait_for_everyone()
 
         accelerator.wait_for_everyone()
 

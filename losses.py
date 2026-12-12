@@ -96,13 +96,18 @@ def _compute_anchor_log_probs(
     z_sft: torch.Tensor,
     alpha: float | torch.Tensor,
     interp_space: str,
+    amid_alpha: float = 0.5,
 ) -> torch.Tensor:
-    """Computes exact full-vocabulary log q^{(t)} in float32 (supports scalar or [N, 1] token alpha)."""
-    if interp_space == "logit":
+    """Computes exact full-vocabulary log q^{(t)} in float32 (supports scalar or [N, 1] token alpha).
+    - 'logit': e-mixture (geometric / logit-space interpolation, AMiD alpha=0).
+    - 'prob':  m-mixture (arithmetic / probability-space interpolation, AMiD alpha=1).
+    - 'power': AMiD generalized alpha-mixture r(x) ∝ ((1-lam)*p_ref(x)^a + lam*p_sft(x)^a)^(1/a).
+    """
+    if interp_space == "logit" or (interp_space == "power" and abs(float(amid_alpha)) < 1e-4):
         # Geometric mixture (e-geodesic): q ∝ p_ref^(1-alpha(h)) * p_sft^alpha(h)
         z_q = (1.0 - alpha) * z_ref + alpha * z_sft
         return F.log_softmax(z_q, dim=-1)
-    elif interp_space == "prob":
+    elif interp_space == "prob" or (interp_space == "power" and abs(float(amid_alpha) - 1.0) < 1e-4):
         # Arithmetic mixture (m-geodesic): q = (1-alpha(h)) * p_ref + alpha(h) * p_sft
         log_p_ref = F.log_softmax(z_ref, dim=-1)
         log_p_sft = F.log_softmax(z_sft, dim=-1)
@@ -117,6 +122,28 @@ def _compute_anchor_log_probs(
         log_w_ref = torch.log(1.0 - alpha_t)
         log_w_sft = torch.log(alpha_t)
         return torch.logsumexp(torch.stack([log_w_ref + log_p_ref, log_w_sft + log_p_sft], dim=0), dim=0)
+    elif interp_space == "power":
+        a_pow = float(amid_alpha)
+        log_p_ref = F.log_softmax(z_ref, dim=-1)
+        log_p_sft = F.log_softmax(z_sft, dim=-1)
+        if not isinstance(alpha, torch.Tensor):
+            if alpha <= 0.0:
+                return log_p_ref
+            if alpha >= 1.0:
+                return log_p_sft
+            alpha_t = torch.tensor(alpha, device=z_ref.device, dtype=torch.float32)
+        else:
+            alpha_t = alpha.clamp(1e-6, 1.0 - 1e-6)
+        if a_pow < 0.0:
+            log_p_ref = log_p_ref.clamp(min=-30.0)
+            log_p_sft = log_p_sft.clamp(min=-30.0)
+        log_w_ref = torch.log(1.0 - alpha_t)
+        log_w_sft = torch.log(alpha_t)
+        u = torch.logsumexp(
+            torch.stack([log_w_ref + a_pow * log_p_ref, log_w_sft + a_pow * log_p_sft], dim=0),
+            dim=0,
+        ) / a_pow
+        return F.log_softmax(u, dim=-1)
     else:
         raise ValueError(f"Unknown interp_space: {interp_space}")
 
@@ -154,8 +181,8 @@ def _chunk_divergence_step(
     s_h: torch.Tensor,
     s_weight: torch.Tensor,
     s_bias: torch.Tensor | None,
-    ref_h: torch.Tensor,
-    ref_weight: torch.Tensor,
+    ref_h: torch.Tensor | None,
+    ref_weight: torch.Tensor | None,
     ref_bias: torch.Tensor | None,
     sft_h: torch.Tensor | None,
     sft_weight: torch.Tensor | None,
@@ -170,6 +197,7 @@ def _chunk_divergence_step(
     token_alpha_max: float = 0.90,
     token_alpha_tau: float = 0.15,
     token_kl_delta: float = 0.10,
+    amid_alpha: float = 0.5,
 ) -> torch.Tensor:
     """Exact full-vocabulary Forward KL / Reverse KL / Generalized JSD for one token chunk."""
     if not torch.is_autocast_enabled() and s_h.dtype != s_weight.dtype:
@@ -178,33 +206,46 @@ def _chunk_divergence_step(
     log_p = F.log_softmax(z_s, dim=-1)
 
     with torch.no_grad():
-        if not torch.is_autocast_enabled() and ref_h.dtype != ref_weight.dtype:
-            ref_h = ref_h.to(ref_weight.dtype)
-        z_ref = F.linear(ref_h, ref_weight, ref_bias).float() / temperature
-        if sft_h is None or sft_weight is None or (token_alpha_mode == "fixed" and alpha <= 0.0):
-            log_q = F.log_softmax(z_ref, dim=-1)
-            del z_ref
-        else:
+        if token_alpha_mode == "fixed" and alpha >= 1.0 and sft_h is not None and sft_weight is not None:
             if not torch.is_autocast_enabled() and sft_h.dtype != sft_weight.dtype:
                 sft_h = sft_h.to(sft_weight.dtype)
             z_sft = F.linear(sft_h, sft_weight, sft_bias).float() / temperature
-            alpha_eff: float | torch.Tensor = (
-                alpha
-                if token_alpha_mode == "fixed"
-                else compute_token_alpha(
-                    z_ref,
-                    z_sft,
-                    alpha=alpha,
-                    token_alpha_mode=token_alpha_mode,
-                    token_alpha_min=token_alpha_min,
-                    token_alpha_max=token_alpha_max,
-                    token_alpha_tau=token_alpha_tau,
-                    target_ids=target_ids,
-                    token_kl_delta=token_kl_delta,
+            log_q = F.log_softmax(z_sft, dim=-1)
+            del z_sft
+        else:
+            if ref_h is None or ref_weight is None:
+                # Online assistant distillation (TAID / AMiD): mix stopgrad(p_student) with p_sft
+                z_ref = z_s.detach()
+            else:
+                if not torch.is_autocast_enabled() and ref_h.dtype != ref_weight.dtype:
+                    ref_h = ref_h.to(ref_weight.dtype)
+                z_ref = F.linear(ref_h, ref_weight, ref_bias).float() / temperature
+            if sft_h is None or sft_weight is None or (token_alpha_mode == "fixed" and alpha <= 0.0):
+                log_q = F.log_softmax(z_ref, dim=-1)
+                del z_ref
+            else:
+                if not torch.is_autocast_enabled() and sft_h.dtype != sft_weight.dtype:
+                    sft_h = sft_h.to(sft_weight.dtype)
+                z_sft = F.linear(sft_h, sft_weight, sft_bias).float() / temperature
+                alpha_eff: float | torch.Tensor = (
+                    alpha
+                    if token_alpha_mode == "fixed"
+                    else compute_token_alpha(
+                        z_ref,
+                        z_sft,
+                        alpha=alpha,
+                        token_alpha_mode=token_alpha_mode,
+                        token_alpha_min=token_alpha_min,
+                        token_alpha_max=token_alpha_max,
+                        token_alpha_tau=token_alpha_tau,
+                        target_ids=target_ids,
+                        token_kl_delta=token_kl_delta,
+                    )
                 )
-            )
-            log_q = _compute_anchor_log_probs(z_ref, z_sft, alpha=alpha_eff, interp_space=interp_space)
-            del z_ref, z_sft
+                log_q = _compute_anchor_log_probs(
+                    z_ref, z_sft, alpha=alpha_eff, interp_space=interp_space, amid_alpha=amid_alpha
+                )
+                del z_ref, z_sft
 
     return compute_token_divergence_beta(log_p, log_q, beta=beta, clamp_min=False).sum()
 
@@ -242,8 +283,8 @@ class AnchoredStudentWrapper(nn.Module):
         attention_mask: torch.Tensor,
         valid_mask: torch.Tensor,
         valid_targets: torch.Tensor,
-        valid_ref_h: torch.Tensor,
-        ref_weight: torch.Tensor,
+        valid_ref_h: torch.Tensor | None,
+        ref_weight: torch.Tensor | None,
         ref_bias: torch.Tensor | None,
         valid_sft_h: torch.Tensor | None,
         sft_weight: torch.Tensor | None,
@@ -259,6 +300,7 @@ class AnchoredStudentWrapper(nn.Module):
         token_alpha_tau: float = 0.15,
         token_kl_delta: float = 0.10,
         return_sum: bool = False,
+        amid_alpha: float = 0.5,
     ) -> torch.Tensor:
         s_backbone, s_head = unwrap_backbone_and_head(self.model)
         s_out = s_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
@@ -276,7 +318,7 @@ class AnchoredStudentWrapper(nn.Module):
         for c_start in range(0, n_valid, logit_chunk_size):
             c_end = min(c_start + logit_chunk_size, n_valid)
             s_h_c = valid_s_h[c_start:c_end]
-            r_h_c = valid_ref_h[c_start:c_end]
+            r_h_c = valid_ref_h[c_start:c_end] if valid_ref_h is not None else None
             t_h_c = valid_sft_h[c_start:c_end] if valid_sft_h is not None else None
             y_c = valid_targets[c_start:c_end]
 
@@ -302,6 +344,7 @@ class AnchoredStudentWrapper(nn.Module):
                     token_alpha_max,
                     token_alpha_tau,
                     token_kl_delta,
+                    amid_alpha,
                     use_reentrant=False,
                 )
             else:
@@ -325,6 +368,7 @@ class AnchoredStudentWrapper(nn.Module):
                     token_alpha_max,
                     token_alpha_tau,
                     token_kl_delta,
+                    amid_alpha,
                 )
             total_div = total_div + chunk_div
 
@@ -335,8 +379,8 @@ class AnchoredStudentWrapper(nn.Module):
 
 def compute_exact_anchored_loss(
     student_model: nn.Module,
-    ref_model: nn.Module,
-    sft_model: nn.Module,
+    ref_model: nn.Module | None,
+    sft_model: nn.Module | None,
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
     labels: torch.Tensor,
@@ -351,10 +395,13 @@ def compute_exact_anchored_loss(
     token_alpha_tau: float = 0.15,
     token_kl_delta: float = 0.10,
     return_sum: bool = False,
+    use_student_as_ref: bool = False,
+    amid_alpha: float = 0.5,
 ) -> tuple[torch.Tensor, int]:
     """
     Lossless, memory-efficient Anchored Learning loss:
     1. Runs frozen ref & SFT backbones sequentially under no_grad (halves peak activation VRAM).
+       Skips ref_model when use_student_as_ref=True (TAID/AMiD) or alpha>=1.0; skips sft_model when alpha<=0.0.
     2. Invokes `student_model(...)` directly through DDP / DeepSpeed `forward()` when wrapped
        with `AnchoredStudentWrapper`, preserving exact multi-GPU gradient sync and `no_sync()`.
     3. Computes exact full-vocabulary KL/JSD in token chunks with activation checkpointing,
@@ -366,8 +413,16 @@ def compute_exact_anchored_loss(
     n_valid = int(valid_targets.numel())
 
     # 1. Frozen reference & SFT backbones sequentially (freed before student activations)
-    valid_ref_h, r_w, r_b = extract_frozen_hidden_states(ref_model, input_ids, attention_mask, valid_mask)
-    valid_sft_h, t_w, t_b = extract_frozen_hidden_states(sft_model, input_ids, attention_mask, valid_mask)
+    need_ref = (not use_student_as_ref) and (ref_model is not None) and not (token_alpha_mode == "fixed" and alpha >= 1.0)
+    need_sft = (sft_model is not None) and not (token_alpha_mode == "fixed" and alpha <= 0.0)
+    if need_ref:
+        valid_ref_h, r_w, r_b = extract_frozen_hidden_states(ref_model, input_ids, attention_mask, valid_mask)
+    else:
+        valid_ref_h, r_w, r_b = None, None, None
+    if need_sft:
+        valid_sft_h, t_w, t_b = extract_frozen_hidden_states(sft_model, input_ids, attention_mask, valid_mask)
+    else:
+        valid_sft_h, t_w, t_b = None, None, None
 
     # 2. Student forward through DDP / DeepSpeed wrapper if wrapped, else direct wrapper call
     unwrapped = student_model.module if hasattr(student_model, "module") else student_model
@@ -395,6 +450,7 @@ def compute_exact_anchored_loss(
         token_alpha_tau=token_alpha_tau,
         token_kl_delta=token_kl_delta,
         return_sum=return_sum,
+        amid_alpha=amid_alpha,
     )
     return loss, n_valid
 

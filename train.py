@@ -319,14 +319,20 @@ def save_checkpoint_with_dtype(
         tokenizer.save_pretrained(out_dir)
         return
     save_sd = {k: v.detach().cpu().to(save_dtype) for k, v in model.state_dict().items()}
-    orig_cfg_dtype = getattr(model.config, "torch_dtype", None)
-    try:
-        model.config.torch_dtype = save_dtype
-        model.save_pretrained(out_dir, state_dict=save_sd)
-        tokenizer.save_pretrained(out_dir)
-    finally:
-        model.config.torch_dtype = orig_cfg_dtype
-        del save_sd
+    dtype_str = str(save_dtype).replace("torch.", "")
+    model.save_pretrained(out_dir, state_dict=save_sd)
+    tokenizer.save_pretrained(out_dir)
+    cfg_path = os.path.join(out_dir, "config.json")
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as cf:
+            cfg_data = json.load(cf)
+        if "dtype" in cfg_data:
+            cfg_data["dtype"] = dtype_str
+        if "torch_dtype" in cfg_data or "dtype" not in cfg_data:
+            cfg_data["torch_dtype"] = dtype_str
+        with open(cfg_path, "w", encoding="utf-8") as cf:
+            json.dump(cfg_data, cf, indent=2, ensure_ascii=False)
+    del save_sd
 
 
 def resolve_schedule(args: argparse.Namespace) -> tuple[int, int, float, float]:

@@ -12,13 +12,16 @@ set -e
 #     stage_9:                 iGSM=0.9520 | MMLU-Pro=0.3990 | Countdown=0.0670 | mean=0.4727
 #   Teacher SFT (1e-6_6250):   iGSM=0.9960 | MMLU-Pro=0.3010 | Countdown=0.0030 | mean=0.4333
 #
-#   TMSC v5 (20261212_0240) — CURRENT SOTA:
+#   TMSC v5 (20261212_0240) — Phase 1 SOTA (balanced):
 #     stage_3: iGSM=0.7440 | MMLU-Pro=0.4100 | Countdown=0.3600 | mean=0.5047
 #     stage_4: iGSM=0.8640 | MMLU-Pro=0.4230 | Countdown=0.3240 | mean=0.5370
 #     stage_5: iGSM=0.8800 | MMLU-Pro=0.4100 | Countdown=0.3780 | mean=0.5560
 #     stage_6: iGSM=0.9100 | MMLU-Pro=0.3960 | Countdown=0.3660 | mean=0.5573
 #     stage_7: iGSM=0.9220 | MMLU-Pro=0.4060 | Countdown=0.3540 | mean=0.5607
-#     stage_8: iGSM=0.9360 | MMLU-Pro=0.4270 | Countdown=0.3580 | mean=0.5737  <-- SOTA
+#     stage_8: iGSM=0.9360 | MMLU-Pro=0.4270 | Countdown=0.3580 | mean=0.5737  <-- Phase 1 SOTA
+#   Phase 2 FP32 Continuation (see run_tmsc_v5_cont_fp32_sota.sh + ds_zero2.json):
+#     stage_9:  iGSM=0.9500 | MMLU-Pro=0.4120 | Countdown=0.3360 | mean=0.5660
+#     stage_10: iGSM=0.9720 | MMLU-Pro=0.4110 | Countdown=0.2810 | mean=0.5547  <-- Domain SOTA
 # ==============================================================================
 
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True

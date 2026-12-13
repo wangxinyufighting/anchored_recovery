@@ -25,6 +25,18 @@ For example: \\boxed{A}
 Let's think step by step!
 """
 
+GENERAL_MCQ_PROMPT = """
+Reason step by step about the correct answer based on the question and options provided.
+After your reasoning, select the single most correct option letter and write it inside \\boxed{}.
+For example: \\boxed{A}
+Let's think step by step!
+"""
+
+BBH_PROMPT = """
+Reason step by step and put your final answer inside \\boxed{}.
+For multiple-choice questions, write the option letter (e.g., \\boxed{(A)} or \\boxed{A}). For Yes/No or True/False questions, write \\boxed{Yes}, \\boxed{No}, \\boxed{True}, or \\boxed{False}.
+"""
+
 MED_QA_PROMPT = """
 Reason step by step about the correct answer based on the question and options provided.
 After your reasoning, you will select the most correct answer (e.g., A, B, C, D) and write it in \\boxed{}. For example: \\boxed{A}
@@ -413,6 +425,81 @@ def _run_humaneval_single(args_tuple: tuple[str, str, str, str, float]) -> tuple
         return False, full_code, f"error:{str(exc)[:120]}"
 
 
+def _run_mbpp_single(args_tuple: tuple[str, list[str], list[str], float]) -> tuple[bool, str, str]:
+    prediction, test_imports, test_list, timeout_s = args_tuple
+    if not prediction or not prediction.strip():
+        return False, "", "empty_code"
+    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", prediction.strip(), flags=re.DOTALL | re.IGNORECASE)
+    code = blocks[0].strip() if blocks else prediction.strip()
+    if not code:
+        return False, "", "empty_code"
+    imp_str = "\n".join(test_imports or [])
+    tests_str = "\n".join(test_list or [])
+    script = f"{imp_str}\n{code}\n\n{tests_str}\n"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+            text=True,
+        )
+        if proc.returncode == 0:
+            return True, code, "passed"
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return False, code, (err[-1][:200] if err else f"rc={proc.returncode}")
+    except subprocess.TimeoutExpired:
+        return False, code, "timeout"
+    except Exception as exc:
+        return False, code, f"error:{str(exc)[:120]}"
+
+
+def _normalize_bbh_answer(ans: str) -> str:
+    s = (ans or "").strip()
+    s = re.sub(r"^\$+|\$+$", "", s).strip()
+    s = re.sub(r"^\\text\{(.*)\}$", r"\1", s).strip()
+    s = re.sub(r"\s+", " ", s).strip()
+    if s.endswith(".") and len(s) > 1:
+        s = s[:-1].strip()
+    return s
+
+
+def is_right_bbh(prediction: str, ground_truth: str) -> tuple[bool, str, str]:
+    gt_raw = _normalize_bbh_answer(ground_truth)
+    boxed = extract_last_boxed(prediction or "")
+    if boxed is not None:
+        pred_raw = _normalize_bbh_answer(boxed)
+    else:
+        m = re.findall(
+            r"(?:final answer|the answer is|answer)\s*[:\-]?\s*\**([^\n.]+)",
+            prediction or "",
+            flags=re.IGNORECASE,
+        )
+        pred_raw = _normalize_bbh_answer(m[-1].strip("* ")) if m else ""
+
+    if not pred_raw:
+        return False, "", gt_raw
+
+    # BBH MCQ targets like "(A)" match "A", "(A)", "(a)", "A. ..."
+    m_gt_mcq = re.fullmatch(r"\(([A-Za-z])\)", gt_raw)
+    if m_gt_mcq:
+        gt_letter = m_gt_mcq.group(1).upper()
+        m_p = re.search(r"\(?([A-Za-z])\)?", pred_raw)
+        pred_letter = m_p.group(1).upper() if m_p else ""
+        return pred_letter == gt_letter, pred_letter, gt_raw
+
+    if pred_raw.lower() == gt_raw.lower():
+        return True, pred_raw, gt_raw
+
+    # Numeric equality fallback (e.g., multistep_arithmetic_two, object_counting)
+    try:
+        if abs(float(pred_raw.replace(",", "")) - float(gt_raw.replace(",", ""))) < 1e-6:
+            return True, pred_raw, gt_raw
+    except Exception:
+        pass
+    return False, pred_raw, gt_raw
+
+
 def _bfcl_standardize_string(s: str) -> str:
     return re.sub(r"[,\./\-_\*\^' ]", "", s.lower())
 
@@ -556,7 +643,14 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
     for key in (
         "ifeval",
         "humaneval",
+        "mbpp",
         "bfcl",
+        "arc_challenge",
+        "gpqa_diamond",
+        "gpqa",
+        "truthfulqa",
+        "bbh",
+        "math500",
         "countdown",
         "medcalc",
         "mmlu_pro",
@@ -569,10 +663,10 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         "tcm",
     ):
         if key in low:
-            return key
+            return "gpqa_diamond" if key == "gpqa" else key
     raise ValueError(
         f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
-        "(one of: igsm, gsm8k, math, countdown, medcalc, mmlu_pro, ifeval, humaneval, bfcl, med_qa, tcm, finance_benchmark_mcq, gsmath)."
+        "(one of: igsm, gsm8k, math, math500, countdown, medcalc, mmlu_pro, ifeval, humaneval, mbpp, bfcl, bbh, arc_challenge, gpqa_diamond, truthfulqa, med_qa, tcm, finance_benchmark_mcq, gsmath)."
     )
 
 
@@ -581,7 +675,12 @@ def get_task_prompt(task: str) -> str | None:
         "gsm8k": IGSM_PROMPT,
         "igsm": IGSM_PROMPT,
         "math": MATH_PROMPT,
+        "math500": MATH_PROMPT,
         "mmlu_pro": MMLU_PRO_PROMPT,
+        "arc_challenge": GENERAL_MCQ_PROMPT,
+        "gpqa_diamond": GENERAL_MCQ_PROMPT,
+        "truthfulqa": GENERAL_MCQ_PROMPT,
+        "bbh": BBH_PROMPT,
         "tcm": TCM_PROMPT,
         "finance_benchmark_mcq": FINANCE_MCQ_PROMPT,
         "med_qa": MED_QA_PROMPT,
@@ -622,6 +721,15 @@ def prepare_messages(
                 f"```python\n{code_prompt}```"
             )
             batch_messages.append([{"role": "user", "content": content}])
+        elif task == "mbpp":
+            desc = item["prompt"]
+            sample_tests = "\n".join((item.get("test_list") or [])[:1])
+            content = (
+                f"Write a Python function to solve the following task:\n{desc}\n\n"
+                f"Your code should pass this test:\n```python\n{sample_tests}\n```\n\n"
+                "Provide your complete Python solution inside a single ```python ... ``` code block."
+            )
+            batch_messages.append([{"role": "user", "content": content}])
         elif task == "bfcl":
             msgs = [dict(m) for m in item["messages"]]
             batch_messages.append(msgs)
@@ -646,7 +754,7 @@ def grade_sample(
     gt = data["messages"][1]["content"] if "messages" in data and len(data["messages"]) > 1 else ""
     if task in ("gsm8k", "igsm"):
         ok, pred, gt_ans = is_right_gsm8k(response, gt)
-    elif task == "math":
+    elif task in ("math", "math500"):
         if not gt:
             for key in ("answer", "gold", "label", "target"):
                 if key in data and data[key] is not None:
@@ -654,8 +762,12 @@ def grade_sample(
                     break
         ok, pred, gt_ans, used_backend = is_right_math(response, gt, grader_backend=math_grader)
         extra_info["grader"] = used_backend
-    elif task in ("mmlu_pro", "tcm", "finance_benchmark_mcq", "med_qa"):
+    elif task in ("mmlu_pro", "arc_challenge", "gpqa_diamond", "truthfulqa", "tcm", "finance_benchmark_mcq", "med_qa"):
         ok, pred, gt_ans = is_right_mcq(response, gt)
+    elif task == "bbh":
+        gt_bbh = data.get("target", gt)
+        extra_info["subtask"] = data.get("subtask", "")
+        ok, pred, gt_ans = is_right_bbh(response, gt_bbh)
     elif task == "countdown":
         gt_y = data["y"]
         nums = data["x"]
@@ -809,7 +921,7 @@ def main() -> None:
             task_max_tokens = args.max_tokens
             if task == "bfcl":
                 task_max_tokens = min(args.max_tokens, 1024)
-            elif task == "humaneval":
+            elif task in ("humaneval", "mbpp"):
                 task_max_tokens = min(args.max_tokens, 2048)
 
             responses = evaluator.generate(
@@ -820,15 +932,22 @@ def main() -> None:
             os.makedirs(resp_dir, exist_ok=True)
             resp_file = os.path.join(resp_dir, f"{ckpt_tag}_{ts}.jsonl")
 
-            # Parallel sandbox execution for HumanEval unit tests
-            humaneval_results: list[tuple[bool, str, str]] | None = None
+            # Parallel sandbox execution for HumanEval / MBPP unit tests
+            code_eval_results: list[tuple[bool, str, str]] | None = None
             if task == "humaneval":
                 work = [
                     (resp, data["prompt"], data["test"], data["entry_point"], 3.0)
                     for data, resp in zip(ds, responses)
                 ]
                 with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-                    humaneval_results = list(pool.map(_run_humaneval_single, work))
+                    code_eval_results = list(pool.map(_run_humaneval_single, work))
+            elif task == "mbpp":
+                work_mbpp = [
+                    (resp, data.get("test_imports", []), data.get("test_list", []), 3.0)
+                    for data, resp in zip(ds, responses)
+                ]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                    code_eval_results = list(pool.map(_run_mbpp_single, work_mbpp))
 
             correct = 0
             empty_cnt = 0
@@ -840,10 +959,15 @@ def main() -> None:
             with open(resp_file, "w", encoding="utf-8") as wf:
                 for idx, (data, resp) in enumerate(zip(ds, responses)):
                     if task == "humaneval":
-                        assert humaneval_results is not None
-                        ok, pred, status = humaneval_results[idx]
+                        assert code_eval_results is not None
+                        ok, pred, status = code_eval_results[idx]
                         gt_ans = data["entry_point"]
                         extra: dict[str, Any] = {"task_id": data["task_id"], "status": status}
+                    elif task == "mbpp":
+                        assert code_eval_results is not None
+                        ok, pred, status = code_eval_results[idx]
+                        gt_ans = str(data.get("task_id", idx))
+                        extra = {"task_id": data.get("task_id", idx), "status": status}
                     else:
                         ok, pred, gt_ans, extra = grade_sample(task, data, resp, math_grader=args.math_grader)
 

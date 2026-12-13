@@ -1,9 +1,11 @@
 import argparse
+import concurrent.futures
 import datetime
 import gc
 import json
 import os
 import re
+import subprocess
 import sys
 from typing import Any
 
@@ -317,6 +319,233 @@ def is_right_math(
 
 
 # ==============================================================================
+# General Capability Graders: IFEval, HumanEval, BFCL v3 AST
+# ==============================================================================
+
+_IFEVAL_UTILS_CACHE: Any = None
+
+
+def _get_ifeval_utils() -> Any:
+    global _IFEVAL_UTILS_CACHE
+    if _IFEVAL_UTILS_CACHE is None:
+        from lm_eval.tasks.ifeval import utils as ifeval_utils
+
+        _IFEVAL_UTILS_CACHE = ifeval_utils
+    return _IFEVAL_UTILS_CACHE
+
+
+def is_right_ifeval(prediction: str, data: dict[str, Any]) -> tuple[bool, str, str, dict[str, Any]]:
+    ifeval_utils = _get_ifeval_utils()
+    resp = prediction or ""
+    inp = ifeval_utils.InputExample(
+        key=data["key"],
+        prompt=data["prompt"],
+        instruction_id_list=data["instruction_id_list"],
+        kwargs=data["kwargs"],
+    )
+    out_strict = ifeval_utils.test_instruction_following_strict(inp, resp)
+    out_loose = ifeval_utils.test_instruction_following_loose(inp, resp)
+    extra = {
+        "prompt_strict": bool(out_strict.follow_all_instructions),
+        "prompt_loose": bool(out_loose.follow_all_instructions),
+        "inst_strict": [bool(x) for x in out_strict.follow_instruction_list],
+        "inst_loose": [bool(x) for x in out_loose.follow_instruction_list],
+        "instruction_id_list": data["instruction_id_list"],
+    }
+    return bool(out_strict.follow_all_instructions), ("non_empty" if resp.strip() else ""), "strict_all", extra
+
+
+def extract_python_code(prediction: str, prompt: str, entry_point: str) -> str:
+    if not prediction:
+        return ""
+    text = prediction.strip()
+    # Prefer fenced ```python ... ``` blocks, then generic ``` ... ```
+    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if blocks:
+        # Pick block defining entry_point if multiple exist; otherwise first non-empty block
+        chosen = None
+        for b in blocks:
+            if f"def {entry_point}" in b:
+                chosen = b
+                break
+        code = chosen if chosen is not None else blocks[0]
+    else:
+        code = text
+
+    code = code.rstrip()
+    if not code.strip():
+        return ""
+
+    # If the model wrote a full function definition for entry_point, preserve imports from prompt
+    if re.search(rf"(?m)^def\s+{re.escape(entry_point)}\s*\(", code):
+        # Extract prefix lines before `def entry_point` in prompt (imports / typing / helper defs)
+        m_ep = re.search(rf"(?m)^def\s+{re.escape(entry_point)}\s*\(", prompt)
+        prefix = prompt[: m_ep.start()] if m_ep else ""
+        return (prefix + "\n" + code) if prefix.strip() else code
+
+    # Otherwise treat as function body completion appended to prompt
+    if not code.startswith((" ", "\t")):
+        code = "\n".join(("    " + ln if ln.strip() else ln) for ln in code.splitlines())
+    return prompt.rstrip("\n") + "\n" + code + "\n"
+
+
+def _run_humaneval_single(args_tuple: tuple[str, str, str, str, float]) -> tuple[bool, str, str]:
+    prediction, prompt, test_code, entry_point, timeout_s = args_tuple
+    full_code = extract_python_code(prediction, prompt, entry_point)
+    if not full_code.strip():
+        return False, "", "empty_code"
+    script = f"{full_code}\n\n{test_code}\n\ncheck({entry_point})\n"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+            text=True,
+        )
+        if proc.returncode == 0:
+            return True, full_code, "passed"
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return False, full_code, (err[-1][:200] if err else f"rc={proc.returncode}")
+    except subprocess.TimeoutExpired:
+        return False, full_code, "timeout"
+    except Exception as exc:
+        return False, full_code, f"error:{str(exc)[:120]}"
+
+
+def _bfcl_standardize_string(s: str) -> str:
+    return re.sub(r"[,\./\-_\*\^' ]", "", s.lower())
+
+
+def _bfcl_value_matches(pred_val: Any, allowed_val: Any) -> bool:
+    if isinstance(allowed_val, bool):
+        return isinstance(pred_val, bool) and pred_val == allowed_val
+    if isinstance(pred_val, bool):
+        return False
+    if isinstance(allowed_val, (int, float)) and isinstance(pred_val, (int, float)):
+        return abs(float(pred_val) - float(allowed_val)) < 1e-6
+    if isinstance(allowed_val, str) and isinstance(pred_val, str):
+        if pred_val == allowed_val:
+            return True
+        return _bfcl_standardize_string(pred_val) == _bfcl_standardize_string(allowed_val)
+    if isinstance(allowed_val, list) and isinstance(pred_val, list):
+        if len(pred_val) != len(allowed_val):
+            return False
+        return all(_bfcl_value_matches(pv, av) for pv, av in zip(pred_val, allowed_val))
+    if isinstance(allowed_val, dict) and isinstance(pred_val, dict):
+        if set(pred_val.keys()) != set(allowed_val.keys()):
+            return False
+        for k, av in allowed_val.items():
+            if isinstance(av, list):
+                if not any(_bfcl_value_matches(pred_val[k], cand) for cand in av):
+                    return False
+            elif not _bfcl_value_matches(pred_val[k], av):
+                return False
+        return True
+    return pred_val == allowed_val
+
+
+def _bfcl_call_matches(pred_call: dict[str, Any], gt_call: dict[str, dict[str, list[Any]]]) -> bool:
+    if not isinstance(pred_call, dict) or not isinstance(gt_call, dict) or len(gt_call) != 1:
+        return False
+    gt_name, gt_params = next(iter(gt_call.items()))
+    pred_name = str(pred_call.get("name", "")).strip()
+    if pred_name != gt_name and pred_name.replace(".", "_") != gt_name.replace(".", "_"):
+        return False
+    pred_args = pred_call.get("arguments", {})
+    if isinstance(pred_args, str):
+        try:
+            pred_args = json.loads(pred_args)
+        except Exception:
+            return False
+    if not isinstance(pred_args, dict):
+        return False
+
+    # Reject hallucinated unexpected parameters
+    for pk in pred_args:
+        if pk not in gt_params:
+            return False
+
+    for gk, allowed_vals in gt_params.items():
+        if not isinstance(allowed_vals, list):
+            allowed_vals = [allowed_vals]
+        optional = any((v == "" or v is None) for v in allowed_vals)
+        if gk not in pred_args or pred_args[gk] is None:
+            if optional:
+                continue
+            return False
+        pv = pred_args[gk]
+        if not any(_bfcl_value_matches(pv, av) for av in allowed_vals if av != "" or pv == ""):
+            return False
+    return True
+
+
+def _bfcl_match_calls_unordered(
+    pred_calls: list[dict[str, Any]], gt_calls: list[dict[str, dict[str, list[Any]]]]
+) -> bool:
+    if len(pred_calls) != len(gt_calls):
+        return False
+    n = len(gt_calls)
+    used = [False] * n
+
+    def backtrack(idx: int) -> bool:
+        if idx == n:
+            return True
+        for j in range(n):
+            if not used[j] and _bfcl_call_matches(pred_calls[idx], gt_calls[j]):
+                used[j] = True
+                if backtrack(idx + 1):
+                    return True
+                used[j] = False
+        return False
+
+    return backtrack(0)
+
+
+def extract_bfcl_tool_calls(prediction: str) -> tuple[list[dict[str, Any]], bool]:
+    """Extract Qwen/Hermes <tool_call>...</tool_call> JSON calls. Returns (calls, parse_error)."""
+    if not prediction:
+        return [], False
+    blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", prediction, flags=re.DOTALL)
+    calls: list[dict[str, Any]] = []
+    parse_err = False
+    for blk in blocks:
+        blk = blk.strip()
+        if not blk:
+            continue
+        try:
+            obj = json.loads(blk)
+            if isinstance(obj, dict) and "name" in obj:
+                calls.append(obj)
+            elif isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, dict) and "name" in item:
+                        calls.append(item)
+            else:
+                parse_err = True
+        except Exception:
+            parse_err = True
+    # Also handle truncated unclosed <tool_call> tag
+    if not blocks and "<tool_call>" in prediction:
+        parse_err = True
+    return calls, parse_err
+
+
+def is_right_bfcl(prediction: str, data: dict[str, Any]) -> tuple[bool, Any, Any, dict[str, Any]]:
+    cat = data.get("category", "simple")
+    gt_calls = data.get("ground_truth", [])
+    pred_calls, parse_err = extract_bfcl_tool_calls(prediction)
+    extra = {"category": cat, "num_pred_calls": len(pred_calls), "parse_error": parse_err}
+    if cat == "irrelevance":
+        ok = (len(pred_calls) == 0) and (not parse_err)
+        return ok, ("no_call" if ok else pred_calls), "no_call", extra
+    if parse_err or not pred_calls:
+        return False, "", gt_calls, extra
+    ok = _bfcl_match_calls_unordered(pred_calls, gt_calls)
+    return ok, pred_calls, gt_calls, extra
+
+
+# ==============================================================================
 # Task Routing & Dataset Loading
 # ==============================================================================
 
@@ -325,6 +554,9 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         return explicit_task.lower()
     low = test_file.lower()
     for key in (
+        "ifeval",
+        "humaneval",
+        "bfcl",
         "countdown",
         "medcalc",
         "mmlu_pro",
@@ -340,7 +572,7 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
             return key
     raise ValueError(
         f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
-        "(one of: igsm, gsm8k, math, countdown, medcalc, mmlu_pro, med_qa, tcm, finance_benchmark_mcq, gsmath)."
+        "(one of: igsm, gsm8k, math, countdown, medcalc, mmlu_pro, ifeval, humaneval, bfcl, med_qa, tcm, finance_benchmark_mcq, gsmath)."
     )
 
 
@@ -373,15 +605,35 @@ def load_jsonl_or_json(test_file: str) -> list[dict[str, Any]]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def prepare_messages(datasets: list[dict[str, Any]], prompt_suffix: str | None = None) -> list[list[dict[str, str]]]:
+def prepare_messages(
+    datasets: list[dict[str, Any]], prompt_suffix: str | None = None, task: str | None = None
+) -> tuple[list[list[dict[str, str]]], list[list[dict[str, Any]]] | None]:
     batch_messages: list[list[dict[str, str]]] = []
+    tools_list: list[list[dict[str, Any]]] | None = [] if task == "bfcl" else None
     for item in datasets:
-        # Copy dict so original `datasets` is never mutated in place
-        user_msg = dict(item["messages"][0])
-        if prompt_suffix is not None:
-            user_msg["content"] = f"{user_msg['content']} {prompt_suffix}"
-        batch_messages.append([user_msg])
-    return batch_messages
+        if task == "ifeval":
+            prompt_text = item["prompt"] if "prompt" in item else item["messages"][0]["content"]
+            batch_messages.append([{"role": "user", "content": prompt_text}])
+        elif task == "humaneval":
+            code_prompt = item["prompt"]
+            content = (
+                "Complete the following Python function. Output your complete solution inside a single "
+                "```python ... ``` code block without any test cases or example calls.\n\n"
+                f"```python\n{code_prompt}```"
+            )
+            batch_messages.append([{"role": "user", "content": content}])
+        elif task == "bfcl":
+            msgs = [dict(m) for m in item["messages"]]
+            batch_messages.append(msgs)
+            assert tools_list is not None
+            tools_list.append(item.get("tools", []))
+        else:
+            # Copy dict so original `datasets` is never mutated in place
+            user_msg = dict(item["messages"][0])
+            if prompt_suffix is not None:
+                user_msg["content"] = f"{user_msg['content']} {prompt_suffix}"
+            batch_messages.append([user_msg])
+    return batch_messages, tools_list
 
 
 def grade_sample(
@@ -415,6 +667,12 @@ def grade_sample(
         ok, pred, gt_ans = is_right_medcalc(response, gt, upper=ub, lower=lb)
     elif task == "gsmath":
         ok, pred, gt_ans = is_right_gsmath(response, gt)
+    elif task == "ifeval":
+        ok, pred, gt_ans, ifeval_extra = is_right_ifeval(response, data)
+        extra_info.update(ifeval_extra)
+    elif task == "bfcl":
+        ok, pred, gt_ans, bfcl_extra = is_right_bfcl(response, data)
+        extra_info.update(bfcl_extra)
     else:
         raise ValueError(f"Unsupported task: {task}")
     return ok, pred, gt_ans, extra_info
@@ -449,14 +707,28 @@ class VLLMBatchEvaluator:
             dtype=torch.bfloat16,
         )
 
-    def generate(self, batch_messages: list[list[dict[str, str]]], max_tokens: int, temperature: float) -> list[str]:
+    def generate(
+        self,
+        batch_messages: list[list[dict[str, str]]],
+        max_tokens: int,
+        temperature: float,
+        tools_list: list[list[dict[str, Any]]] | None = None,
+    ) -> list[str]:
         sampling_params = SamplingParams(
             temperature=temperature,
             max_tokens=max_tokens,
             stop=self.stop_tokens,
             n=1,
         )
-        outputs = self.llm.chat(messages=batch_messages, sampling_params=sampling_params, use_tqdm=True)
+        if tools_list is not None:
+            tok = self.llm.get_tokenizer()
+            prompts = [
+                tok.apply_chat_template(msgs, tools=tools, tokenize=False, add_generation_prompt=True)
+                for msgs, tools in zip(batch_messages, tools_list)
+            ]
+            outputs = self.llm.generate(prompts=prompts, sampling_params=sampling_params, use_tqdm=True)
+        else:
+            outputs = self.llm.chat(messages=batch_messages, sampling_params=sampling_params, use_tqdm=True)
         return [out.outputs[0].text if (out and out.outputs) else "" for out in outputs]
 
     def close(self) -> None:
@@ -520,12 +792,12 @@ def main() -> None:
     eff_max_model_len = max(args.max_model_len, args.max_tokens + 2048)
 
     # Preload all test sets once
-    loaded_tasks: list[tuple[str, str, list[dict[str, Any]], list[list[dict[str, str]]]]] = []
+    loaded_tasks: list[tuple[str, str, list[dict[str, Any]], list[list[dict[str, str]]], list[list[dict[str, Any]]] | None]] = []
     for tf in args.test_files:
         task = infer_task_name(tf, args.task if len(args.test_files) == 1 else None)
         ds = load_jsonl_or_json(tf)
-        msgs = prepare_messages(ds, prompt_suffix=get_task_prompt(task))
-        loaded_tasks.append((task, tf, ds, msgs))
+        msgs, tools_list = prepare_messages(ds, prompt_suffix=get_task_prompt(task), task=task)
+        loaded_tasks.append((task, tf, ds, msgs, tools_list))
 
     summary_rows: list[tuple[str, str, float, float]] = []
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -533,26 +805,73 @@ def main() -> None:
     for mp in model_paths:
         evaluator = VLLMBatchEvaluator(mp, args.gpu_memory_utilization, eff_max_model_len)
         ckpt_tag = os.path.basename(mp.rstrip("/"))
-        for task, tf, ds, msgs in loaded_tasks:
-            responses = evaluator.generate(msgs, max_tokens=args.max_tokens, temperature=args.temperature)
+        for task, tf, ds, msgs, tools_list in loaded_tasks:
+            task_max_tokens = args.max_tokens
+            if task == "bfcl":
+                task_max_tokens = min(args.max_tokens, 1024)
+            elif task == "humaneval":
+                task_max_tokens = min(args.max_tokens, 2048)
+
+            responses = evaluator.generate(
+                msgs, max_tokens=task_max_tokens, temperature=args.temperature, tools_list=tools_list
+            )
 
             resp_dir = os.path.join(args.output_dir, "responses", task)
             os.makedirs(resp_dir, exist_ok=True)
             resp_file = os.path.join(resp_dir, f"{ckpt_tag}_{ts}.jsonl")
 
+            # Parallel sandbox execution for HumanEval unit tests
+            humaneval_results: list[tuple[bool, str, str]] | None = None
+            if task == "humaneval":
+                work = [
+                    (resp, data["prompt"], data["test"], data["entry_point"], 3.0)
+                    for data, resp in zip(ds, responses)
+                ]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                    humaneval_results = list(pool.map(_run_humaneval_single, work))
+
             correct = 0
             empty_cnt = 0
+            ifeval_ploose = 0
+            ifeval_is_ok, ifeval_is_tot = 0, 0
+            ifeval_il_ok, ifeval_il_tot = 0, 0
+            bfcl_cat_stats: dict[str, list[int]] = {}
+
             with open(resp_file, "w", encoding="utf-8") as wf:
                 for idx, (data, resp) in enumerate(zip(ds, responses)):
-                    ok, pred, gt_ans, extra = grade_sample(task, data, resp, math_grader=args.math_grader)
+                    if task == "humaneval":
+                        assert humaneval_results is not None
+                        ok, pred, status = humaneval_results[idx]
+                        gt_ans = data["entry_point"]
+                        extra: dict[str, Any] = {"task_id": data["task_id"], "status": status}
+                    else:
+                        ok, pred, gt_ans, extra = grade_sample(task, data, resp, math_grader=args.math_grader)
+
+                    if task == "ifeval":
+                        ifeval_ploose += int(extra["prompt_loose"])
+                        ifeval_is_ok += sum(int(x) for x in extra["inst_strict"])
+                        ifeval_is_tot += len(extra["inst_strict"])
+                        ifeval_il_ok += sum(int(x) for x in extra["inst_loose"])
+                        ifeval_il_tot += len(extra["inst_loose"])
+                    elif task == "bfcl":
+                        cat = extra["category"]
+                        st = bfcl_cat_stats.setdefault(cat, [0, 0])
+                        st[0] += int(ok)
+                        st[1] += 1
+
                     if pred is None or pred == "" or pred == "[]" or pred == "-1000000000":
                         empty_cnt += 1
                     correct += int(ok)
+                    prompt_str = (
+                        data["messages"][0]["content"]
+                        if "messages" in data and data["messages"]
+                        else data.get("prompt", "")
+                    )
                     wf.write(
                         json.dumps(
                             {
                                 "index": idx,
-                                "prompt": data["messages"][0]["content"],
+                                "prompt": prompt_str,
                                 "is_right": ok,
                                 "extracted_gt": gt_ans,
                                 "extracted_pred": pred,
@@ -569,10 +888,24 @@ def main() -> None:
             summary_rows.append((ckpt_tag, task, acc, empty_rate))
 
             with open(summary_tsv, "a", encoding="utf-8") as sf:
-                sf.write(f"{mp}\t{task}\t{acc:.4f}\t{empty_rate:.4f}\t{tf}\t{args.max_tokens}\t{args.temperature}\n")
+                sf.write(f"{mp}\t{task}\t{acc:.4f}\t{empty_rate:.4f}\t{tf}\t{task_max_tokens}\t{args.temperature}\n")
 
             print(f"[{ckpt_tag} | {task}] Acc = {correct}/{len(ds)} ({acc:.4f}) | Empty = {empty_cnt}/{len(ds)} ({empty_rate:.4f}) -> {resp_file}")
-            if task == "math":
+            if task == "ifeval":
+                pl = ifeval_ploose / max(len(ds), 1)
+                is_acc = ifeval_is_ok / max(ifeval_is_tot, 1)
+                il_acc = ifeval_il_ok / max(ifeval_il_tot, 1)
+                print(
+                    f"  -> [IFEval Details] prompt_strict={acc:.4f} | prompt_loose={pl:.4f} | "
+                    f"inst_strict={is_acc:.4f} | inst_loose={il_acc:.4f}"
+                )
+            elif task == "bfcl":
+                parts = [f"{c}={v[0]}/{v[1]}({v[0]/max(v[1],1):.4f})" for c, v in sorted(bfcl_cat_stats.items())]
+                ast_ok = sum(v[0] for c, v in bfcl_cat_stats.items() if c != "irrelevance")
+                ast_tot = sum(v[1] for c, v in bfcl_cat_stats.items() if c != "irrelevance")
+                ast_acc = ast_ok / max(ast_tot, 1)
+                print(f"  -> [BFCL Details] AST_non_irrel={ast_ok}/{ast_tot}({ast_acc:.4f}) | " + " | ".join(parts))
+            elif task == "math":
                 print(f"  -> Official eval_math.py command: python evaluation/eval_math.py --gold-file {tf} --pred-file {resp_file}")
 
         evaluator.close()

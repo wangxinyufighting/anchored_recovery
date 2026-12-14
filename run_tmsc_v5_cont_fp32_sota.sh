@@ -13,11 +13,12 @@ set -e
 #     stage_9:                 iGSM=0.9520 | MMLU-Pro=0.3990 | Countdown=0.0670 | mean=0.4727
 #
 #   Phase 1 — TMSC v5 (bf16, run_tmsc_v5_sota.sh, 20261212_0240):
-#     stage_8 (best balanced): iGSM=0.9360 | MMLU-Pro=0.4270 | Countdown=0.3580 | mean=0.5737
+#     stage_8 (best balanced): iGSM=0.9360 | MMLU-Pro=0.4270 | Countdown=0.3580 | Gen-7=0.5844 (98.8% Base)
 #
 #   Phase 2 — TMSC v5 FP32 Continuation (this script, ds_zero2.json, 20261212_1511):
-#     stage_9  (a=0.3847):     iGSM=0.9500 | MMLU-Pro=0.4120 | Countdown=0.3360 | mean=0.5660
-#     stage_10 (a=0.4234):     iGSM=0.9720 | MMLU-Pro=0.4110 | Countdown=0.2810 | mean=0.5547  <-- Domain SOTA
+#     stage_9  (a=0.3847):     iGSM=0.9500 | MMLU-Pro=0.4120 | Countdown=0.3360 | Gen-7=0.5796 (98.0% Base)
+#     stage_10 (a=0.4234):     iGSM=0.9720 | MMLU-Pro=0.4110 | Countdown=0.2810 | mean3=0.5547
+#     stage_11 (fp32):         iGSM=0.9840 | MMLU-Pro=0.4010 | Countdown=0.2860 | Gen-7=0.5654 (HumanEval=0.7622) <-- Domain SOTA
 # ==============================================================================
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID

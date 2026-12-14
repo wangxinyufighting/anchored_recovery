@@ -638,7 +638,7 @@ def normalize_tcm_sd_label(text: str) -> str:
         return ""
     s = text.strip()
     # If multi-line, inspect first non-empty line unless an explicit label prefix appears later
-    m_pref = re.search(r"(?:证型诊断|中医证型|证型|诊断|答案)[：:\s]+([^\n。；，,]+)", s)
+    m_pref = re.search(r"(?:证型诊断|中医证型|初步诊断|证型|诊断|答案)[：:\s为是]+([^\n。；，,]+)", s)
     if m_pref:
         s = m_pref.group(1).strip()
     else:

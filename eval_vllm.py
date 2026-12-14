@@ -1,4 +1,5 @@
 import argparse
+import ast
 import concurrent.futures
 import datetime
 import gc
@@ -667,6 +668,86 @@ def is_right_tcm_sd(prediction: str, ground_truth: str) -> tuple[bool, str, str,
     return norm_em, pred_norm, gt_norm, extra
 
 
+def extract_gancao_tcm_list(prediction: str) -> tuple[list[str], bool, bool]:
+    """
+    Extract predicted TCM entity list from Gancao-TCM-Instruct output.
+    Returns (items, has_answer_tag, has_think_tag).
+    Prefers <answer>[...]</answer>; falls back to last JSON/Python list [...] for fair Base eval.
+    """
+    if not prediction:
+        return [], False, False
+    has_think = ("<think>" in prediction) and ("</think>" in prediction)
+
+    def _parse_list_str(raw: str) -> list[str] | None:
+        raw = raw.strip()
+        if not raw:
+            return None
+        for loader in (json.loads, ast.literal_eval):
+            try:
+                obj = loader(raw)
+                if isinstance(obj, list):
+                    cleaned = [str(x).strip() for x in obj if isinstance(x, (str, int, float)) and str(x).strip()]
+                    return cleaned
+            except Exception:
+                pass
+        return None
+
+    ans_matches = re.findall(r"<answer>\s*(.*?)\s*</answer>", prediction, flags=re.DOTALL)
+    if ans_matches:
+        parsed = _parse_list_str(ans_matches[-1])
+        if parsed is not None:
+            return parsed, True, has_think
+        # Try finding [...] inside <answer> block
+        inner_lists = re.findall(r"\[[^\[\]]*\]", ans_matches[-1], flags=re.DOTALL)
+        for cand in reversed(inner_lists):
+            parsed = _parse_list_str(cand)
+            if parsed is not None:
+                return parsed, True, has_think
+        return [], True, has_think
+
+    # Fair fallback for Base model without <answer> tags: last [...] list (skipping tuple lists inside <think>)
+    text_no_think = re.sub(r"<think>.*?</think>", "", prediction, flags=re.DOTALL)
+    cand_lists = re.findall(r"\[[^\[\]]*\]", text_no_think, flags=re.DOTALL)
+    for cand in reversed(cand_lists):
+        parsed = _parse_list_str(cand)
+        if parsed is not None:
+            return parsed, False, has_think
+    return [], False, has_think
+
+
+def is_right_gancao_tcm(prediction: str, data: dict[str, Any]) -> tuple[bool, list[str], list[str], dict[str, Any]]:
+    gt_list = data.get("ground_truth_list")
+    if not isinstance(gt_list, list):
+        gt_raw = ""
+        if "messages" in data and data["messages"]:
+            gt_raw = str(data["messages"][-1].get("content", ""))
+        gt_list, _, _ = extract_gancao_tcm_list(gt_raw)
+    gt_clean = [str(x).strip() for x in gt_list if str(x).strip()]
+    pred_list, has_ans_tag, has_think_tag = extract_gancao_tcm_list(prediction)
+
+    pred_set = set(pred_list)
+    gt_set = set(gt_clean)
+    tp = len(pred_set & gt_set)
+    prec = tp / len(pred_set) if pred_set else 0.0
+    rec = tp / len(gt_set) if gt_set else 0.0
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+    union = len(pred_set | gt_set)
+    jaccard = tp / union if union > 0 else 0.0
+    em = bool(gt_set) and (pred_set == gt_set)
+    extra = {
+        "ability": str(data.get("ability", "unknown")),
+        "f1": f1,
+        "precision": prec,
+        "recall": rec,
+        "jaccard": jaccard,
+        "exact_match": em,
+        "has_answer_tag": has_ans_tag,
+        "has_think_tag": has_think_tag,
+        "resp_chars": len(prediction.strip()) if prediction else 0,
+    }
+    return em, pred_list, gt_clean, extra
+
+
 # ==============================================================================
 # Task Routing & Dataset Loading
 # ==============================================================================
@@ -676,6 +757,8 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         return explicit_task.lower()
     low = test_file.lower()
     for key in (
+        "gancao_tcm",
+        "gancao",
         "tcm_sd",
         "ifeval",
         "humaneval",
@@ -699,10 +782,14 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         "tcm",
     ):
         if key in low:
-            return "gpqa_diamond" if key == "gpqa" else key
+            if key == "gpqa":
+                return "gpqa_diamond"
+            if key == "gancao":
+                return "gancao_tcm"
+            return key
     raise ValueError(
         f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
-        "(one of: igsm, gsm8k, math, math500, countdown, medcalc, mmlu_pro, ifeval, humaneval, mbpp, bfcl, bbh, arc_challenge, gpqa_diamond, truthfulqa, med_qa, tcm_sd, tcm, finance_benchmark_mcq, gsmath)."
+        "(one of: igsm, gsm8k, math, math500, countdown, medcalc, mmlu_pro, ifeval, humaneval, mbpp, bfcl, bbh, arc_challenge, gpqa_diamond, truthfulqa, med_qa, gancao_tcm, tcm_sd, tcm, finance_benchmark_mcq, gsmath)."
     )
 
 
@@ -771,6 +858,9 @@ def prepare_messages(
             batch_messages.append(msgs)
             assert tools_list is not None
             tools_list.append(item.get("tools", []))
+        elif task == "gancao_tcm":
+            msgs = [dict(m) for m in item["messages"] if m.get("role") != "assistant"]
+            batch_messages.append(msgs)
         else:
             # Copy dict so original `datasets` is never mutated in place
             user_msg = dict(item["messages"][0])
@@ -825,6 +915,9 @@ def grade_sample(
         gt_sd = data.get("answer", gt)
         ok, pred, gt_ans, sd_extra = is_right_tcm_sd(response, gt_sd)
         extra_info.update(sd_extra)
+    elif task == "gancao_tcm":
+        ok, pred, gt_ans, gc_extra = is_right_gancao_tcm(response, data)
+        extra_info.update(gc_extra)
     else:
         raise ValueError(f"Unsupported task: {task}")
     return ok, pred, gt_ans, extra_info
@@ -963,7 +1056,7 @@ def main() -> None:
                 task_max_tokens = min(args.max_tokens, 1024)
             elif task == "tcm_sd":
                 task_max_tokens = min(args.max_tokens, 256)
-            elif task in ("humaneval", "mbpp"):
+            elif task in ("humaneval", "mbpp", "gancao_tcm"):
                 task_max_tokens = min(args.max_tokens, 2048)
 
             responses = evaluator.generate(
@@ -1001,6 +1094,13 @@ def main() -> None:
             tcmsd_sub_hit = 0
             tcmsd_chars = 0
             tcmsd_pairs: list[tuple[str, str]] = []
+            gc_f1_sum = 0.0
+            gc_jacc_sum = 0.0
+            gc_em_cnt = 0
+            gc_tag_ok = 0
+            gc_think_ok = 0
+            gc_chars = 0
+            gc_ab_f1: dict[str, list[float]] = {}
 
             with open(resp_file, "w", encoding="utf-8") as wf:
                 for idx, (data, resp) in enumerate(zip(ds, responses)):
@@ -1033,8 +1133,16 @@ def main() -> None:
                         tcmsd_sub_hit += int(extra["substring_hit"])
                         tcmsd_chars += int(extra["resp_chars"])
                         tcmsd_pairs.append((str(gt_ans), str(pred)))
+                    elif task == "gancao_tcm":
+                        gc_f1_sum += float(extra["f1"])
+                        gc_jacc_sum += float(extra["jaccard"])
+                        gc_em_cnt += int(extra["exact_match"])
+                        gc_tag_ok += int(extra["has_answer_tag"])
+                        gc_think_ok += int(extra["has_think_tag"])
+                        gc_chars += int(extra["resp_chars"])
+                        gc_ab_f1.setdefault(str(extra["ability"]), []).append(float(extra["f1"]))
 
-                    if pred is None or pred == "" or pred == "[]" or pred == "-1000000000":
+                    if pred is None or pred == "" or pred == [] or pred == "[]" or pred == "-1000000000":
                         empty_cnt += 1
                     correct += int(ok)
                     prompt_str = (
@@ -1058,14 +1166,28 @@ def main() -> None:
                         + "\n"
                     )
 
-            acc = correct / max(len(ds), 1)
+            acc = (gc_f1_sum / max(len(ds), 1)) if task == "gancao_tcm" else (correct / max(len(ds), 1))
             empty_rate = empty_cnt / max(len(ds), 1)
             summary_rows.append((ckpt_tag, task, acc, empty_rate))
 
             with open(summary_tsv, "a", encoding="utf-8") as sf:
                 sf.write(f"{mp}\t{task}\t{acc:.4f}\t{empty_rate:.4f}\t{tf}\t{task_max_tokens}\t{args.temperature}\n")
 
-            print(f"[{ckpt_tag} | {task}] Acc = {correct}/{len(ds)} ({acc:.4f}) | Empty = {empty_cnt}/{len(ds)} ({empty_rate:.4f}) -> {resp_file}")
+            if task == "gancao_tcm":
+                n_gc = max(len(ds), 1)
+                ab_parts = [f"{ab}={sum(vs)/max(len(vs),1):.4f}" for ab, vs in sorted(gc_ab_f1.items())]
+                print(
+                    f"[{ckpt_tag} | {task}] MeanSetF1 = {acc:.4f} | EM = {gc_em_cnt}/{len(ds)} ({gc_em_cnt/n_gc:.4f}) "
+                    f"| Empty = {empty_cnt}/{len(ds)} ({empty_rate:.4f}) -> {resp_file}"
+                )
+                print(
+                    f"  -> [Gancao-TCM Details] mean_f1={acc:.4f} | em={gc_em_cnt/n_gc:.4f} | "
+                    f"jaccard={gc_jacc_sum/n_gc:.4f} | tag_ok={gc_tag_ok/n_gc:.4f} | "
+                    f"think_ok={gc_think_ok/n_gc:.4f} | avg_chars={gc_chars/n_gc:.1f} | "
+                    + " | ".join(ab_parts)
+                )
+            else:
+                print(f"[{ckpt_tag} | {task}] Acc = {correct}/{len(ds)} ({acc:.4f}) | Empty = {empty_cnt}/{len(ds)} ({empty_rate:.4f}) -> {resp_file}")
             if task == "ifeval":
                 pl = ifeval_ploose / max(len(ds), 1)
                 is_acc = ifeval_is_ok / max(ifeval_is_tot, 1)

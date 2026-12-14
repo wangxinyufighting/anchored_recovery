@@ -632,6 +632,41 @@ def is_right_bfcl(prediction: str, data: dict[str, Any]) -> tuple[bool, Any, Any
     return ok, pred_calls, gt_calls, extra
 
 
+def normalize_tcm_sd_label(text: str) -> str:
+    """Normalize a TCM-SD syndrome diagnosis string for exact-match grading."""
+    if not text:
+        return ""
+    s = text.strip()
+    # If multi-line, inspect first non-empty line unless an explicit label prefix appears later
+    m_pref = re.search(r"(?:证型诊断|中医证型|证型|诊断|答案)[：:\s]+([^\n。；，,]+)", s)
+    if m_pref:
+        s = m_pref.group(1).strip()
+    else:
+        lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+        s = lines[0] if lines else ""
+    # Strip markdown emphasis, quotes, brackets, and trailing punctuation
+    s = re.sub(r"[*`\"'“”‘’《》【】\[\]()（）]", "", s).strip()
+    s = re.sub(r"^(?:为|是|属于)\s*", "", s)
+    s = re.sub(r"[。\.，,；;！!？?\s]+$", "", s).strip()
+    return s
+
+
+def is_right_tcm_sd(prediction: str, ground_truth: str) -> tuple[bool, str, str, dict[str, Any]]:
+    gt = ground_truth.strip()
+    pred_raw = prediction.strip() if prediction else ""
+    pred_norm = normalize_tcm_sd_label(pred_raw)
+    gt_norm = normalize_tcm_sd_label(gt)
+    raw_em = bool(gt) and (pred_raw == gt)
+    norm_em = bool(gt_norm) and (pred_norm == gt_norm)
+    sub_hit = bool(gt_norm) and (gt_norm in pred_raw)
+    extra = {
+        "raw_em": raw_em,
+        "substring_hit": sub_hit,
+        "resp_chars": len(pred_raw),
+    }
+    return norm_em, pred_norm, gt_norm, extra
+
+
 # ==============================================================================
 # Task Routing & Dataset Loading
 # ==============================================================================
@@ -641,6 +676,7 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         return explicit_task.lower()
     low = test_file.lower()
     for key in (
+        "tcm_sd",
         "ifeval",
         "humaneval",
         "mbpp",
@@ -666,7 +702,7 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
             return "gpqa_diamond" if key == "gpqa" else key
     raise ValueError(
         f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
-        "(one of: igsm, gsm8k, math, math500, countdown, medcalc, mmlu_pro, ifeval, humaneval, mbpp, bfcl, bbh, arc_challenge, gpqa_diamond, truthfulqa, med_qa, tcm, finance_benchmark_mcq, gsmath)."
+        "(one of: igsm, gsm8k, math, math500, countdown, medcalc, mmlu_pro, ifeval, humaneval, mbpp, bfcl, bbh, arc_challenge, gpqa_diamond, truthfulqa, med_qa, tcm_sd, tcm, finance_benchmark_mcq, gsmath)."
     )
 
 
@@ -785,6 +821,10 @@ def grade_sample(
     elif task == "bfcl":
         ok, pred, gt_ans, bfcl_extra = is_right_bfcl(response, data)
         extra_info.update(bfcl_extra)
+    elif task == "tcm_sd":
+        gt_sd = data.get("answer", gt)
+        ok, pred, gt_ans, sd_extra = is_right_tcm_sd(response, gt_sd)
+        extra_info.update(sd_extra)
     else:
         raise ValueError(f"Unsupported task: {task}")
     return ok, pred, gt_ans, extra_info
@@ -921,6 +961,8 @@ def main() -> None:
             task_max_tokens = args.max_tokens
             if task == "bfcl":
                 task_max_tokens = min(args.max_tokens, 1024)
+            elif task == "tcm_sd":
+                task_max_tokens = min(args.max_tokens, 256)
             elif task in ("humaneval", "mbpp"):
                 task_max_tokens = min(args.max_tokens, 2048)
 
@@ -955,6 +997,10 @@ def main() -> None:
             ifeval_is_ok, ifeval_is_tot = 0, 0
             ifeval_il_ok, ifeval_il_tot = 0, 0
             bfcl_cat_stats: dict[str, list[int]] = {}
+            tcmsd_raw_em = 0
+            tcmsd_sub_hit = 0
+            tcmsd_chars = 0
+            tcmsd_pairs: list[tuple[str, str]] = []
 
             with open(resp_file, "w", encoding="utf-8") as wf:
                 for idx, (data, resp) in enumerate(zip(ds, responses)):
@@ -982,6 +1028,11 @@ def main() -> None:
                         st = bfcl_cat_stats.setdefault(cat, [0, 0])
                         st[0] += int(ok)
                         st[1] += 1
+                    elif task == "tcm_sd":
+                        tcmsd_raw_em += int(extra["raw_em"])
+                        tcmsd_sub_hit += int(extra["substring_hit"])
+                        tcmsd_chars += int(extra["resp_chars"])
+                        tcmsd_pairs.append((str(gt_ans), str(pred)))
 
                     if pred is None or pred == "" or pred == "[]" or pred == "-1000000000":
                         empty_cnt += 1
@@ -1029,6 +1080,26 @@ def main() -> None:
                 ast_tot = sum(v[1] for c, v in bfcl_cat_stats.items() if c != "irrelevance")
                 ast_acc = ast_ok / max(ast_tot, 1)
                 print(f"  -> [BFCL Details] AST_non_irrel={ast_ok}/{ast_tot}({ast_acc:.4f}) | " + " | ".join(parts))
+            elif task == "tcm_sd":
+                n_sd = max(len(ds), 1)
+                classes = sorted({g for g, _ in tcmsd_pairs if g})
+                f1s: list[float] = []
+                w_f1_num = 0.0
+                for cls in classes:
+                    tp = sum(1 for g, p in tcmsd_pairs if g == cls and p == cls)
+                    fp = sum(1 for g, p in tcmsd_pairs if g != cls and p == cls)
+                    fn = sum(1 for g, p in tcmsd_pairs if g == cls and p != cls)
+                    sup = tp + fn
+                    f1 = (2.0 * tp / (2.0 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else 0.0
+                    f1s.append(f1)
+                    w_f1_num += f1 * sup
+                macro_f1 = sum(f1s) / max(len(classes), 1)
+                weighted_f1 = w_f1_num / n_sd
+                print(
+                    f"  -> [TCM-SD Details] norm_em={acc:.4f} | raw_em={tcmsd_raw_em/n_sd:.4f} | "
+                    f"sub_hit={tcmsd_sub_hit/n_sd:.4f} | macro_f1={macro_f1:.4f} | "
+                    f"weighted_f1={weighted_f1:.4f} | avg_chars={tcmsd_chars/n_sd:.1f}"
+                )
             elif task == "math":
                 print(f"  -> Official eval_math.py command: python evaluation/eval_math.py --gold-file {tf} --pred-file {resp_file}")
 

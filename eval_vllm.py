@@ -794,9 +794,11 @@ def _extract_sylvanl_herbs(text: str) -> list[str]:
 def _extract_sylvanl_field(text: str, field_name: str, stop_fields: list[str]) -> str:
     if not text:
         return ""
+    # Strip markdown bold/heading markers so Base outputs like "**证型**：..." parse fairly
+    clean = re.sub(r"[*#`]+", "", text)
     stop_pat = "|".join(f"(?:{re.escape(sf)}[：:])" for sf in stop_fields)
     pat = rf"{re.escape(field_name)}[：:]\s*(.*?)(?=(?:{stop_pat})|\n\s*\n|$)"
-    m = re.search(pat, text, flags=re.DOTALL)
+    m = re.search(pat, clean, flags=re.DOTALL)
     return m.group(1).strip() if m else ""
 
 
@@ -850,12 +852,14 @@ def is_right_sylvanl_tcm(prediction: str, data: dict[str, Any]) -> tuple[bool, A
     if pred_syn_seg:
         pred_syn = set(_split_cn_items(pred_syn_seg.splitlines()[0]))
     else:
-        pred_syn = set(re.findall(r"[\u4e00-\u9fff]{2,7}证", pred_raw))
+        raw_syns = re.findall(r"(?:^|[\s，,。；;：:为是的、])([\u4e00-\u9fff]{2,6}证)", pred_raw)
+        pred_syn = set(raw_syns)
 
     if pred_form_seg:
         pred_form = set(_split_cn_items(pred_form_seg.splitlines()[0]))
     else:
-        pred_form = set(re.findall(r"[\u4e00-\u9fff]{2,8}(?:汤|散|丸|饮|膏|丹)", pred_raw))
+        raw_forms = re.findall(r"(?:^|[\s，,。；;：:如用合或、]|方剂)([\u4e00-\u9fff]{2,7}(?:汤|散|丸|饮|膏|丹))", pred_raw)
+        pred_form = set(raw_forms)
 
     if pred_herb_seg:
         pred_herbs = set(_extract_sylvanl_herbs(pred_herb_seg))

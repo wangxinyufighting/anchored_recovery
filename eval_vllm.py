@@ -748,6 +748,146 @@ def is_right_gancao_tcm(prediction: str, data: dict[str, Any]) -> tuple[bool, li
     return em, pred_list, gt_clean, extra
 
 
+_SYLVANL_HERB_STOPWORDS = {
+    "中药", "方剂", "证型", "诊断", "治法", "治疗方案", "组成", "药物", "处方", "药材",
+    "水煎服", "每日", "一剂", "日一剂", "适量", "先煎", "后下", "包煎", "另煎", "冲服",
+    "烊化", "煎服", "分服", "温服", "早晚", "饭后", "饭前", "建议", "注意", "加减",
+}
+
+
+def _sylvanl_set_f1(pred_set: set[str], gt_set: set[str]) -> float:
+    if not pred_set or not gt_set:
+        return 0.0
+    tp = len(pred_set & gt_set)
+    if tp == 0:
+        return 0.0
+    prec = tp / len(pred_set)
+    rec = tp / len(gt_set)
+    return 2.0 * prec * rec / (prec + rec)
+
+
+def _extract_sylvanl_herbs(text: str) -> list[str]:
+    if not text:
+        return []
+    # Strip bracketed preparation notes such as (先煎), （包煎）
+    cleaned = re.sub(r"[\(（][^\)）]{1,12}[\)）]", " ", text)
+    # Split on whitespace, punctuation, and list markers
+    parts = re.split(r"[\s,，、；;。:：\n\r\t\|/•·]+", cleaned)
+    herbs: list[str] = []
+    for tok in parts:
+        tok = tok.strip()
+        if not tok:
+            continue
+        tok = re.sub(r"^\d+[\.、\)）]\s*", "", tok)
+        tok = re.sub(r"[*`\"'“”‘’《》【】\[\]]", "", tok)
+        # Strip trailing dosage numbers & units (e.g. 姜半夏15.0, 黄芪30g, 大枣5枚)
+        tok = re.sub(r"\d+(?:\.\d+)?\s*(?:g|G|克|两|钱|枚|片|根|支|粒|袋|包|ml|ML|朵|条|只|个|把|撮)?$", "", tok)
+        tok = tok.strip()
+        if not tok or tok in _SYLVANL_HERB_STOPWORDS:
+            continue
+        # Keep pure Chinese herb names of length 1..8 (typically 2..6 chars)
+        if re.fullmatch(r"[\u4e00-\u9fff]{1,8}", tok):
+            herbs.append(tok)
+    return herbs
+
+
+def _extract_sylvanl_field(text: str, field_name: str, stop_fields: list[str]) -> str:
+    if not text:
+        return ""
+    stop_pat = "|".join(f"(?:{re.escape(sf)}[：:])" for sf in stop_fields)
+    pat = rf"{re.escape(field_name)}[：:]\s*(.*?)(?=(?:{stop_pat})|\n\s*\n|$)"
+    m = re.search(pat, text, flags=re.DOTALL)
+    return m.group(1).strip() if m else ""
+
+
+def _split_cn_items(seg: str) -> list[str]:
+    if not seg:
+        return []
+    seg = re.sub(r"[\(（][^\)）]{1,16}[\)）]", " ", seg)
+    parts = re.split(r"[\s,，、；;。:：\n\r\t/]+", seg)
+    out: list[str] = []
+    for p in parts:
+        p = re.sub(r"[*`\"'“”‘’《》【】\[\]]", "", p).strip()
+        if p and p not in _SYLVANL_HERB_STOPWORDS and re.search(r"[\u4e00-\u9fff]", p):
+            out.append(p)
+    return out
+
+
+def is_right_sylvanl_tcm(prediction: str, data: dict[str, Any]) -> tuple[bool, Any, Any, dict[str, Any]]:
+    subset = str(data.get("subset", "struct_general"))
+    gt_raw = str(data.get("output", "")).strip()
+    pred_raw = prediction.strip() if prediction else ""
+
+    if subset == "struct_prescription":
+        gt_herbs = set(_extract_sylvanl_herbs(gt_raw))
+        herb_seg = _extract_sylvanl_field(pred_raw, "中药", ["用法", "注意", "煎服"]) or pred_raw
+        pred_herbs = set(_extract_sylvanl_herbs(herb_seg))
+        herb_f1 = _sylvanl_set_f1(pred_herbs, gt_herbs)
+        dosage_pairs = re.findall(r"[\u4e00-\u9fff]{1,8}\s*\d+(?:\.\d+)?", pred_raw)
+        format_ok = len(dosage_pairs) >= 3
+        score = herb_f1
+        extra = {
+            "subset": subset,
+            "score": score,
+            "herb_f1": herb_f1,
+            "syndrome_f1": None,
+            "formula_f1": None,
+            "format_ok": format_ok,
+            "resp_chars": len(pred_raw),
+        }
+        return (herb_f1 >= 0.5), sorted(pred_herbs), sorted(gt_herbs), extra
+
+    # struct_general: 证型 + 方剂 + 中药
+    gt_syn = set(_split_cn_items(_extract_sylvanl_field(gt_raw, "证型", ["治疗方案", "方剂", "中药", "治法"])))
+    gt_form = set(_split_cn_items(_extract_sylvanl_field(gt_raw, "方剂", ["中药", "证型", "治法", "治疗方案"])))
+    gt_herbs = set(_extract_sylvanl_herbs(_extract_sylvanl_field(gt_raw, "中药", ["用法", "注意"])))
+
+    pred_syn_seg = _extract_sylvanl_field(pred_raw, "证型", ["治疗方案", "方剂", "中药", "治法"])
+    pred_form_seg = _extract_sylvanl_field(pred_raw, "方剂", ["中药", "证型", "治法", "治疗方案"])
+    pred_herb_seg = _extract_sylvanl_field(pred_raw, "中药", ["用法", "注意", "煎服"])
+
+    # Fair fallbacks for zero-shot Base responses without exact schema prefixes
+    if pred_syn_seg:
+        pred_syn = set(_split_cn_items(pred_syn_seg.splitlines()[0]))
+    else:
+        pred_syn = set(re.findall(r"[\u4e00-\u9fff]{2,7}证", pred_raw))
+
+    if pred_form_seg:
+        pred_form = set(_split_cn_items(pred_form_seg.splitlines()[0]))
+    else:
+        pred_form = set(re.findall(r"[\u4e00-\u9fff]{2,8}(?:汤|散|丸|饮|膏|丹)", pred_raw))
+
+    if pred_herb_seg:
+        pred_herbs = set(_extract_sylvanl_herbs(pred_herb_seg))
+    else:
+        # Try explicit prescription labels before full-text fallback
+        alt_seg = (
+            _extract_sylvanl_field(pred_raw, "组成", ["用法", "注意"])
+            or _extract_sylvanl_field(pred_raw, "处方", ["用法", "注意"])
+            or pred_raw
+        )
+        pred_herbs = set(_extract_sylvanl_herbs(alt_seg))
+
+    syn_f1 = _sylvanl_set_f1(pred_syn, gt_syn)
+    form_f1 = _sylvanl_set_f1(pred_form, gt_form)
+    herb_f1 = _sylvanl_set_f1(pred_herbs, gt_herbs)
+    score = (syn_f1 + form_f1 + herb_f1) / 3.0
+    format_ok = bool(pred_syn_seg) and bool(pred_form_seg) and bool(pred_herb_seg)
+
+    pred_struct = {"syndrome": sorted(pred_syn), "formula": sorted(pred_form), "herbs": sorted(pred_herbs)}
+    gt_struct = {"syndrome": sorted(gt_syn), "formula": sorted(gt_form), "herbs": sorted(gt_herbs)}
+    extra = {
+        "subset": subset,
+        "score": score,
+        "herb_f1": herb_f1,
+        "syndrome_f1": syn_f1,
+        "formula_f1": form_f1,
+        "format_ok": format_ok,
+        "resp_chars": len(pred_raw),
+    }
+    return (score >= 0.5), pred_struct, gt_struct, extra
+
+
 # ==============================================================================
 # Task Routing & Dataset Loading
 # ==============================================================================
@@ -757,6 +897,8 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         return explicit_task.lower()
     low = test_file.lower()
     for key in (
+        "sylvanl_tcm",
+        "sylvanl",
         "gancao_tcm",
         "gancao",
         "tcm_sd",
@@ -786,6 +928,8 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
                 return "gpqa_diamond"
             if key == "gancao":
                 return "gancao_tcm"
+            if key == "sylvanl":
+                return "sylvanl_tcm"
             return key
     raise ValueError(
         f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
@@ -861,6 +1005,11 @@ def prepare_messages(
         elif task == "gancao_tcm":
             msgs = [dict(m) for m in item["messages"] if m.get("role") != "assistant"]
             batch_messages.append(msgs)
+        elif task == "sylvanl_tcm":
+            inst = str(item.get("instruction", "")).strip()
+            inp = str(item.get("input", "")).strip()
+            content = f"{inst}\n{inp}" if inp else inst
+            batch_messages.append([{"role": "user", "content": content}])
         else:
             # Copy dict so original `datasets` is never mutated in place
             user_msg = dict(item["messages"][0])
@@ -918,6 +1067,9 @@ def grade_sample(
     elif task == "gancao_tcm":
         ok, pred, gt_ans, gc_extra = is_right_gancao_tcm(response, data)
         extra_info.update(gc_extra)
+    elif task == "sylvanl_tcm":
+        ok, pred, gt_ans, sy_extra = is_right_sylvanl_tcm(response, data)
+        extra_info.update(sy_extra)
     else:
         raise ValueError(f"Unsupported task: {task}")
     return ok, pred, gt_ans, extra_info
@@ -1056,6 +1208,8 @@ def main() -> None:
                 task_max_tokens = min(args.max_tokens, 1024)
             elif task == "tcm_sd":
                 task_max_tokens = min(args.max_tokens, 256)
+            elif task == "sylvanl_tcm":
+                task_max_tokens = min(args.max_tokens, 512)
             elif task in ("humaneval", "mbpp", "gancao_tcm"):
                 task_max_tokens = min(args.max_tokens, 2048)
 
@@ -1101,6 +1255,15 @@ def main() -> None:
             gc_think_ok = 0
             gc_chars = 0
             gc_ab_f1: dict[str, list[float]] = {}
+            sy_score_sum = 0.0
+            sy_herb_all: list[float] = []
+            sy_gen_scores: list[float] = []
+            sy_gen_syn: list[float] = []
+            sy_gen_form: list[float] = []
+            sy_gen_herb: list[float] = []
+            sy_pre_herb: list[float] = []
+            sy_fmt_ok = 0
+            sy_chars = 0
 
             with open(resp_file, "w", encoding="utf-8") as wf:
                 for idx, (data, resp) in enumerate(zip(ds, responses)):
@@ -1141,8 +1304,28 @@ def main() -> None:
                         gc_think_ok += int(extra["has_think_tag"])
                         gc_chars += int(extra["resp_chars"])
                         gc_ab_f1.setdefault(str(extra["ability"]), []).append(float(extra["f1"]))
+                    elif task == "sylvanl_tcm":
+                        sy_score_sum += float(extra["score"])
+                        sy_herb_all.append(float(extra["herb_f1"]))
+                        sy_fmt_ok += int(extra["format_ok"])
+                        sy_chars += int(extra["resp_chars"])
+                        if extra["subset"] == "struct_general":
+                            sy_gen_scores.append(float(extra["score"]))
+                            sy_gen_syn.append(float(extra["syndrome_f1"]))
+                            sy_gen_form.append(float(extra["formula_f1"]))
+                            sy_gen_herb.append(float(extra["herb_f1"]))
+                        else:
+                            sy_pre_herb.append(float(extra["herb_f1"]))
 
-                    if pred is None or pred == "" or pred == [] or pred == "[]" or pred == "-1000000000":
+                    is_empty_pred = (
+                        pred is None
+                        or pred == ""
+                        or pred == []
+                        or pred == "[]"
+                        or pred == "-1000000000"
+                        or (isinstance(pred, dict) and not any(pred.values()))
+                    )
+                    if is_empty_pred:
                         empty_cnt += 1
                     correct += int(ok)
                     prompt_str = (
@@ -1166,7 +1349,12 @@ def main() -> None:
                         + "\n"
                     )
 
-            acc = (gc_f1_sum / max(len(ds), 1)) if task == "gancao_tcm" else (correct / max(len(ds), 1))
+            if task == "gancao_tcm":
+                acc = gc_f1_sum / max(len(ds), 1)
+            elif task == "sylvanl_tcm":
+                acc = sy_score_sum / max(len(ds), 1)
+            else:
+                acc = correct / max(len(ds), 1)
             empty_rate = empty_cnt / max(len(ds), 1)
             summary_rows.append((ckpt_tag, task, acc, empty_rate))
 
@@ -1185,6 +1373,19 @@ def main() -> None:
                     f"jaccard={gc_jacc_sum/n_gc:.4f} | tag_ok={gc_tag_ok/n_gc:.4f} | "
                     f"think_ok={gc_think_ok/n_gc:.4f} | avg_chars={gc_chars/n_gc:.1f} | "
                     + " | ".join(ab_parts)
+                )
+            elif task == "sylvanl_tcm":
+                n_sy = max(len(ds), 1)
+                _avg = lambda xs: (sum(xs) / len(xs)) if xs else 0.0
+                print(
+                    f"[{ckpt_tag} | {task}] MeanDomainF1 = {acc:.4f} | OverallHerbF1 = {_avg(sy_herb_all):.4f} "
+                    f"| Empty = {empty_cnt}/{len(ds)} ({empty_rate:.4f}) -> {resp_file}"
+                )
+                print(
+                    f"  -> [SylvanL-TCM Details] mean_f1={acc:.4f} | overall_herb_f1={_avg(sy_herb_all):.4f} | "
+                    f"gen_3field_f1={_avg(sy_gen_scores):.4f} | gen_syn_f1={_avg(sy_gen_syn):.4f} | "
+                    f"gen_form_f1={_avg(sy_gen_form):.4f} | gen_herb_f1={_avg(sy_gen_herb):.4f} | "
+                    f"presc_herb_f1={_avg(sy_pre_herb):.4f} | format_ok={sy_fmt_ok/n_sy:.4f} | avg_chars={sy_chars/n_sy:.1f}"
                 )
             else:
                 print(f"[{ckpt_tag} | {task}] Acc = {correct}/{len(ds)} ({acc:.4f}) | Empty = {empty_cnt}/{len(ds)} ({empty_rate:.4f}) -> {resp_file}")

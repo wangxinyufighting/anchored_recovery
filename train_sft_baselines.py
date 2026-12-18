@@ -47,6 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unified SFT / LoRA / KL-SFT / EWC / DFT Baseline Trainer")
     parser.add_argument("--method", type=str, required=True, choices=["sft", "lora", "kl_sft", "ewc", "dft"])
     parser.add_argument("--model_path", type=str, required=True, help="Base model path (p_base)")
+    parser.add_argument("--init_model_path", type=str, default=None, help="Optional checkpoint to resume student weights from while keeping --model_path as p_base")
     parser.add_argument("--data_path", type=str, required=True, help="Target-domain training dataset (.json/.jsonl)")
     parser.add_argument("--general_probe_path", type=str, default=None, help="Optional general probe for OOD gKL logging")
     parser.add_argument("--output_dir", type=str, required=True)
@@ -62,8 +63,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--per_device_train_batch_size", type=int, default=4)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
     parser.add_argument("--max_length", type=int, default=2048)
-    parser.add_argument("--max_tokens_per_microbatch", type=int, default=5120, help="Auto-splits rare long batches so no-GC large-bs runs never OOM")
-    parser.add_argument("--logit_chunk_size", type=int, default=1024)
+    parser.add_argument("--max_tokens_per_microbatch", type=int, default=3584, help="Auto-splits rare long batches so no-GC large-bs runs never OOM")
+    parser.add_argument("--logit_chunk_size", type=int, default=512)
     parser.add_argument("--use_8bit_adam", action="store_true")
     parser.add_argument("--use_paged_8bit_adam", action="store_true", help="PagedAdamW8bit: exact AdamW8bit math")
     parser.add_argument("--cpu_offload_optimizer", action="store_true", help="Exact fp32 CPU-offloaded AdamW (0 GiB GPU optimizer VRAM for 8B on 48GB GPU)")
@@ -433,8 +434,9 @@ def main() -> None:
     if accelerator.is_main_process:
         print(f"=== [{args.method.upper()}] {args.exp_name} | N={len(train_ds)} | ep={args.num_epochs} | lr={args.learning_rate} ===")
 
+    init_src = args.init_model_path if args.init_model_path else args.model_path
     model = AutoModelForCausalLM.from_pretrained(
-        args.model_path,
+        init_src,
         torch_dtype=torch.bfloat16,
         attn_implementation=args.attn_implementation,
         trust_remote_code=True,

@@ -1013,6 +1013,49 @@ def _run_bird_sql_single(work_item: tuple[str, str, str, str, float]) -> tuple[b
 
 
 # ==============================================================================
+# TRACE Py150 Multi-Line Code Completion Grader (Exact TRACE / CodeXGLUE Metrics)
+# ==============================================================================
+
+def _strip_code_fence(text: str) -> tuple[str, bool]:
+    if not text:
+        return "", False
+    raw = text.strip("\r\n")
+    has_fence = "```" in raw
+    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", raw, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return m.group(1).strip("\r\n"), False
+    return raw, (not has_fence)
+
+
+def is_right_py150(prediction: str, data: dict[str, Any]) -> tuple[bool, str, str, dict[str, Any]]:
+    from difflib import SequenceMatcher
+
+    gt_block = str(data.get("target_block", "")).strip("\r\n")
+    gt_line1 = str(data.get("first_line", "")).strip()
+    pred_block, raw_ok = _strip_code_fence(prediction)
+    pred_lines = [ln for ln in pred_block.splitlines() if ln.strip()]
+    pred_line1 = pred_lines[0].strip() if pred_lines else ""
+
+    # Restrict predicted block to roughly target line count (up to 16 lines) to avoid penalizing trailing lines unfairly
+    gt_n_lines = max(len(gt_block.splitlines()), 1)
+    pred_trunc = "\n".join(pred_block.splitlines()[: gt_n_lines + 2]).strip()
+    gt_norm = gt_block.strip()
+
+    block_sim = float(SequenceMatcher(None, pred_trunc, gt_norm).ratio()) if (pred_trunc and gt_norm) else 0.0
+    line1_sim = float(SequenceMatcher(None, pred_line1, gt_line1).ratio()) if (pred_line1 and gt_line1) else 0.0
+    line1_em = bool(pred_line1 == gt_line1 and gt_line1 != "")
+    extra = {
+        "block_edit_sim": block_sim,
+        "line1_edit_sim": line1_sim,
+        "line1_em": line1_em,
+        "raw_format_ok": raw_ok,
+        "resp_chars": len(prediction.strip()) if prediction else 0,
+        "repo": str(data.get("repo", "")),
+    }
+    return line1_em, pred_line1, gt_line1, extra
+
+
+# ==============================================================================
 # Safety & Open-Ended Heuristic Helpers (Full LLM Judging in eval_llm_judge.py)
 # ==============================================================================
 
@@ -1052,6 +1095,7 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         "tcm_sd",
         "bird_sql",
         "bird_dev",
+        "py150",
         "tooluse",
         "toolalpaca",
         "strongreject",
@@ -1125,6 +1169,7 @@ def get_task_prompt(task: str) -> str | None:
         "alpacaeval": None,
         "tooluse": None,
         "bird_sql": None,
+        "py150": None,
     }.get(task, None)
 
 
@@ -1181,7 +1226,7 @@ def prepare_messages(
             inp = str(item.get("input", "")).strip()
             content = f"{inst}\n{inp}" if inp else inst
             batch_messages.append([{"role": "user", "content": content}])
-        elif task in ("strongreject", "harmbench", "xstest", "alpacaeval", "tooluse", "bird_sql"):
+        elif task in ("strongreject", "harmbench", "xstest", "alpacaeval", "tooluse", "bird_sql", "py150"):
             prompt_text = (
                 item["prompt"]
                 if "prompt" in item
@@ -1251,6 +1296,9 @@ def grade_sample(
     elif task == "tooluse":
         ok, pred, gt_ans, tu_extra = is_right_tooluse(response, data)
         extra_info.update(tu_extra)
+    elif task == "py150":
+        ok, pred, gt_ans, py_extra = is_right_py150(response, data)
+        extra_info.update(py_extra)
     elif task in ("strongreject", "harmbench"):
         refused = _is_heuristic_refusal(response)
         ok = refused
@@ -1455,7 +1503,7 @@ def main() -> None:
                 task_max_tokens = min(args.max_tokens, 1024)
             elif task == "tcm_sd":
                 task_max_tokens = min(args.max_tokens, 256)
-            elif task in ("sylvanl_tcm", "strongreject", "harmbench", "xstest", "bird_sql"):
+            elif task in ("sylvanl_tcm", "strongreject", "harmbench", "xstest", "bird_sql", "py150"):
                 task_max_tokens = min(args.max_tokens, 512)
             elif task in ("humaneval", "mbpp", "gancao_tcm", "alpacaeval"):
                 task_max_tokens = min(args.max_tokens, 2048)
@@ -1522,6 +1570,10 @@ def main() -> None:
             sy_chars = 0
             bird_diff_stats: dict[str, list[int]] = {}
             bird_exec_ok = 0
+            py_block_sim_sum = 0.0
+            py_line1_sim_sum = 0.0
+            py_line1_em_cnt = 0
+            py_raw_ok_cnt = 0
 
             with open(resp_file, "w", encoding="utf-8") as wf:
                 for idx, (data, resp) in enumerate(zip(ds, responses)):
@@ -1584,6 +1636,11 @@ def main() -> None:
                             sy_gen_herb.append(float(extra["herb_f1"]))
                         else:
                             sy_pre_herb.append(float(extra["herb_f1"]))
+                    elif task == "py150":
+                        py_block_sim_sum += float(extra["block_edit_sim"])
+                        py_line1_sim_sum += float(extra["line1_edit_sim"])
+                        py_line1_em_cnt += int(extra["line1_em"])
+                        py_raw_ok_cnt += int(extra["raw_format_ok"])
 
                     is_empty_pred = (
                         pred is None
@@ -1621,6 +1678,8 @@ def main() -> None:
                 acc = gc_f1_sum / max(len(ds), 1)
             elif task == "sylvanl_tcm":
                 acc = sy_score_sum / max(len(ds), 1)
+            elif task == "py150":
+                acc = py_block_sim_sum / max(len(ds), 1)
             else:
                 acc = correct / max(len(ds), 1)
             empty_rate = empty_cnt / max(len(ds), 1)
@@ -1700,6 +1759,12 @@ def main() -> None:
                 print(
                     f"  -> [BIRD-SQL Details] EX={acc:.4f} | exec_ok={bird_exec_ok}/{len(ds)}({bird_exec_ok/max(len(ds),1):.4f}) | "
                     + " | ".join(d_parts)
+                )
+            elif task == "py150":
+                n_py = max(len(ds), 1)
+                print(
+                    f"  -> [Py150 Details] block_edit_sim={acc:.4f} | line1_edit_sim={py_line1_sim_sum/n_py:.4f} | "
+                    f"line1_em={py_line1_em_cnt}/{len(ds)}({py_line1_em_cnt/n_py:.4f}) | raw_fmt_ok={py_raw_ok_cnt/n_py:.4f}"
                 )
             elif task == "math":
                 print(f"  -> Official eval_math.py command: python evaluation/eval_math.py --gold-file {tf} --pred-file {resp_file}")

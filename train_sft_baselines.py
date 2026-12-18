@@ -62,9 +62,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--per_device_train_batch_size", type=int, default=4)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
     parser.add_argument("--max_length", type=int, default=2048)
-    parser.add_argument("--max_tokens_per_microbatch", type=int, default=8192, help="Auto-splits rare long batches so no-GC large-bs runs never OOM")
+    parser.add_argument("--max_tokens_per_microbatch", type=int, default=5120, help="Auto-splits rare long batches so no-GC large-bs runs never OOM")
     parser.add_argument("--logit_chunk_size", type=int, default=1024)
     parser.add_argument("--use_8bit_adam", action="store_true")
+    parser.add_argument("--use_paged_8bit_adam", action="store_true", help="PagedAdamW8bit: exact AdamW8bit math, prevents OOM on 8B full-param 48GB GPU")
     parser.add_argument("--gradient_checkpointing", action="store_true")
     parser.add_argument("--group_by_length", action="store_true")
     parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["sdpa", "flash_attention_2", "eager"])
@@ -309,6 +310,8 @@ def save_checkpoint(
 def main() -> None:
     args = parse_args()
     set_seed(args.seed)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
     accelerator = Accelerator(mixed_precision="bf16")
     device = accelerator.device
 
@@ -413,7 +416,10 @@ def main() -> None:
         base_model.to(device)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    if args.use_8bit_adam:
+    if args.use_paged_8bit_adam:
+        import bitsandbytes as bnb
+        optimizer = bnb.optim.PagedAdamW8bit(trainable_params, lr=args.learning_rate, weight_decay=args.weight_decay)
+    elif args.use_8bit_adam:
         import bitsandbytes as bnb
         optimizer = bnb.optim.AdamW8bit(trainable_params, lr=args.learning_rate, weight_decay=args.weight_decay)
     else:

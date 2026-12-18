@@ -77,6 +77,7 @@ def evaluate_domain_probe(
     token_alpha_tau: float = 0.15,
     token_kl_delta: float = 0.10,
     base_probe_cache: dict[str, Any] | None = None,
+    offload_models: bool = False,
 ) -> dict[str, float]:
     """
     Evaluates exact Table-4 stage diagnostics on a fixed subset of target-domain samples:
@@ -95,6 +96,61 @@ def evaluate_domain_probe(
     s_backbone, s_head = unwrap_backbone_and_head(student_model)
     r_backbone, r_head = unwrap_backbone_and_head(ref_model)
     t_backbone, t_head = unwrap_backbone_and_head(sft_model)
+
+    cached_r_h: list[torch.Tensor] | None = None
+    cached_t_h: list[torch.Tensor] | None = None
+    r_w_gpu: torch.Tensor | None = None
+    r_b_gpu: torch.Tensor | None = None
+    t_w_gpu: torch.Tensor | None = None
+    t_b_gpu: torch.Tensor | None = None
+
+    if offload_models:
+        # Run sft and ref one at a time on GPU so 8B fits comfortably within 48GB VRAM alongside student
+        s_was_gpu = next(student_model.parameters()).device.type == "cuda"
+        if s_was_gpu:
+            student_model.to("cpu")
+            torch.cuda.empty_cache()
+
+        cached_t_h = []
+        sft_model.to(device)
+        t_backbone, t_head = unwrap_backbone_and_head(sft_model)
+        t_w_cpu = t_head.weight.detach().cpu().clone()
+        t_b_cpu = t_head.bias.detach().cpu().clone() if getattr(t_head, "bias", None) is not None else None
+        for batch in probe_loader:
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            valid_mask = batch["labels"][:, 1:].to(device, non_blocking=True) != -100
+            if int(valid_mask.sum().item()) == 0:
+                cached_t_h.append(torch.empty(0, dtype=torch.bfloat16))
+            else:
+                th = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+                cached_t_h.append(th.detach().cpu())
+        sft_model.to("cpu")
+        torch.cuda.empty_cache()
+
+        cached_r_h = []
+        ref_model.to(device)
+        r_backbone, r_head = unwrap_backbone_and_head(ref_model)
+        r_w_cpu = r_head.weight.detach().cpu().clone()
+        r_b_cpu = r_head.bias.detach().cpu().clone() if getattr(r_head, "bias", None) is not None else None
+        for batch in probe_loader:
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            valid_mask = batch["labels"][:, 1:].to(device, non_blocking=True) != -100
+            if int(valid_mask.sum().item()) == 0:
+                cached_r_h.append(torch.empty(0, dtype=torch.bfloat16))
+            else:
+                rh = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+                cached_r_h.append(rh.detach().cpu())
+        ref_model.to("cpu")
+        torch.cuda.empty_cache()
+
+        student_model.to(device)
+        s_backbone, s_head = unwrap_backbone_and_head(student_model)
+        r_w_gpu = r_w_cpu.to(device)
+        r_b_gpu = r_b_cpu.to(device) if r_b_cpu is not None else None
+        t_w_gpu = t_w_cpu.to(device)
+        t_b_gpu = t_b_cpu.to(device) if t_b_cpu is not None else None
 
     b_hidden_cpu: torch.Tensor | None = None
     b_w_gpu: torch.Tensor | None = None
@@ -116,7 +172,7 @@ def evaluate_domain_probe(
     total_tokens = 0
 
     try:
-        for batch in probe_loader:
+        for b_idx, batch in enumerate(probe_loader):
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             attention_mask = batch["attention_mask"].to(device, non_blocking=True)
             labels = batch["labels"].to(device, non_blocking=True)
@@ -129,14 +185,22 @@ def evaluate_domain_probe(
                 continue
 
             s_h = s_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
-            r_h = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
-            t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+            if offload_models and cached_r_h is not None and cached_t_h is not None:
+                r_h = cached_r_h[b_idx].to(device, non_blocking=True)
+                t_h = cached_t_h[b_idx].to(device, non_blocking=True)
+            else:
+                r_h = r_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
+                t_h = t_backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state[:, :-1][valid_mask]
 
             for c_start in range(0, n_valid, logit_chunk_size):
                 c_end = min(c_start + logit_chunk_size, n_valid)
                 z_s = s_head(s_h[c_start:c_end]).float() / eff_temp
-                z_r = r_head(r_h[c_start:c_end]).float() / eff_temp
-                z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
+                if offload_models and r_w_gpu is not None and t_w_gpu is not None:
+                    z_r = F.linear(r_h[c_start:c_end], r_w_gpu, r_b_gpu).float() / eff_temp
+                    z_t = F.linear(t_h[c_start:c_end], t_w_gpu, t_b_gpu).float() / eff_temp
+                else:
+                    z_r = r_head(r_h[c_start:c_end]).float() / eff_temp
+                    z_t = t_head(t_h[c_start:c_end]).float() / eff_temp
                 y_c = valid_targets[c_start:c_end]
 
                 log_p_s = F.log_softmax(z_s, dim=-1)
@@ -180,7 +244,7 @@ def evaluate_domain_probe(
 
             total_tokens += n_valid
     finally:
-        del b_w_gpu, b_b_gpu
+        del b_w_gpu, b_b_gpu, r_w_gpu, r_b_gpu, t_w_gpu, t_b_gpu, cached_r_h, cached_t_h
 
     denom = max(total_tokens, 1)
     result = {
@@ -1105,7 +1169,7 @@ def solve_stage_alpha_tmsc(
 
             total_tokens += n_valid
     finally:
-        del b_w_gpu, b_b_gpu
+        del b_w_gpu, b_b_gpu, r_w_gpu, r_b_gpu, t_w_gpu, t_b_gpu, cached_r_h, cached_t_h
 
     # 3. Curve reconstruction (origin-consistent general drift prediction)
     denom = max(total_tokens, 1)

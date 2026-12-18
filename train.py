@@ -35,7 +35,13 @@ from diagnostics import (
     solve_stage_alpha_thermo_equal_kl,
     solve_stage_alpha_tmsc,
 )
-from losses import AnchoredStudentWrapper, compute_exact_anchored_loss, compute_exact_ref_kl_loss
+from losses import (
+    AnchoredStudentWrapper,
+    compute_exact_anchored_loss,
+    compute_exact_ref_kl_loss,
+    extract_frozen_hidden_states,
+    unwrap_backbone_and_head,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -218,6 +224,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_length", type=int, default=4096)
     parser.add_argument("--logit_chunk_size", type=int, default=256, help="Token chunk size for exact full-vocab lm_head KL")
     parser.add_argument("--use_8bit_adam", action="store_true", help="Use bitsandbytes 8-bit AdamW (for plain DDP without DeepSpeed)")
+    parser.add_argument("--cpu_offload_optimizer", action="store_true", help="2-split 8-bit AdamW offloading 2/3 of states to CPU RAM for single-GPU 8B training")
+    parser.add_argument("--offload_frozen_to_cpu", action="store_true", help="Stream frozen ref/sft backbones from CPU per optimizer window (100% lossless, enables 8B TMSC on 1x48GB GPU)")
     parser.add_argument(
         "--torch_dtype",
         type=str,
@@ -273,6 +281,68 @@ def parse_args() -> argparse.Namespace:
         help="Last completed stage index in --resume_from_dir (e.g. 8 loads stage_8 as starting student/ref and continues from stage_9)",
     )
     return parser.parse_args()
+
+
+class SplitOffloadAdamW8bit:
+    """100% exact 8-bit AdamW keeping 1/3 of states on GPU and streaming 2/3 from CPU at step() (~1s overhead)."""
+
+    def __init__(self, gpu_params: list[torch.nn.Parameter], lr: float, weight_decay: float = 0.0, gpu_frac: float = 0.34):
+        import bitsandbytes as bnb
+
+        self.gpu_params = [p for p in gpu_params if p.requires_grad]
+        total_numel = sum(p.numel() for p in self.gpu_params)
+        keep_target = int(total_numel * gpu_frac)
+        self.params_a: list[torch.nn.Parameter] = []
+        self.params_b: list[torch.nn.Parameter] = []
+        acc = 0
+        for p in self.gpu_params:
+            if acc < keep_target:
+                self.params_a.append(p)
+                acc += p.numel()
+            else:
+                self.params_b.append(p)
+        if not self.params_a and self.params_b:
+            self.params_a.append(self.params_b.pop(0))
+        self.opt_a = bnb.optim.AdamW8bit(self.params_a, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.999), eps=1e-8)
+        self.opt_b = bnb.optim.AdamW8bit(self.params_b, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.999), eps=1e-8) if self.params_b else None
+        self._b_offloaded = False
+
+    def _move_state(self, opt: torch.optim.Optimizer, target_device: str | torch.device) -> None:
+        is_cpu = str(target_device) == "cpu"
+        for st in opt.state.values():
+            for k, v in st.items():
+                if isinstance(v, torch.Tensor) and v.ndim > 0:
+                    st[k] = v.to(device=("cpu" if is_cpu else target_device), non_blocking=(not is_cpu))
+
+    def zero_grad(self) -> None:
+        for gp in self.gpu_params:
+            gp.grad = None
+
+    @torch.no_grad()
+    def step_with_clip(self, max_grad_norm: float) -> None:
+        if max_grad_norm and max_grad_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(self.gpu_params, max_grad_norm)
+        self.opt_a.step()
+        for p in self.params_a:
+            p.grad = None
+        if self.opt_b is not None and self.params_b:
+            cur_lr = self.opt_a.param_groups[0]["lr"]
+            for g in self.opt_b.param_groups:
+                g["lr"] = cur_lr
+            dev = self.params_b[0].device
+            if self._b_offloaded:
+                self._move_state(self.opt_b, dev)
+            self.opt_b.step()
+            for p in self.params_b:
+                p.grad = None
+            self._move_state(self.opt_b, "cpu")
+            self._b_offloaded = True
+            torch.cuda.empty_cache()
+
+    def release(self) -> None:
+        self.opt_a.state.clear()
+        if self.opt_b is not None:
+            self.opt_b.state.clear()
 
 
 def build_optimizer(
@@ -965,6 +1035,11 @@ def main() -> None:
         stage_step_scale = 1.0
         early_stop_stage = False
 
+        # Ensure ref_model & sft_model are on GPU for stage-alpha solvers (student not loaded yet -> 30.6G for 8B)
+        if args.offload_frozen_to_cpu:
+            ref_model.to(device)
+            sft_model.to(device)
+
         if use_equal_kl_stage:
             if accelerator.is_main_process:
                 stage_alpha_info = solve_stage_alpha_equal_kl(
@@ -1250,14 +1325,6 @@ def main() -> None:
             .get("device")
             == "cpu"
         )
-        optimizer = build_optimizer(
-            student_wrapper,
-            lr=stage_lr,
-            weight_decay=args.weight_decay,
-            attn_lr_ratio=args.attn_lr_ratio,
-            use_8bit_adam=args.use_8bit_adam,
-            use_ds_cpu_adam=use_ds_cpu_adam,
-        )
         # Temporarily offload frozen ref/sft models to CPU during DeepSpeed/DDP init so
         # Stage1And2ZeroOptimizer's temporary flattened_buffer allocation has full GPU headroom.
         ref_model.to("cpu")
@@ -1265,12 +1332,42 @@ def main() -> None:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        # Prepare student_wrapper + optimizer first, then attach lr_scheduler to the underlying optimizer
-        # and step it explicitly on sync_gradients (works for both plain DDP and DeepSpeed without double-stepping).
-        student_wrapper, optimizer = accelerator.prepare(student_wrapper, optimizer)
+        split_offload_opt: SplitOffloadAdamW8bit | None = None
+        if args.cpu_offload_optimizer:
+            student_wrapper.to(device)
+            split_offload_opt = SplitOffloadAdamW8bit(
+                list(student_wrapper.parameters()), lr=stage_lr, weight_decay=args.weight_decay
+            )
+            optimizer = split_offload_opt.opt_a
+            if accelerator.num_processes > 1:
+                student_wrapper = accelerator.prepare(student_wrapper)
+        else:
+            optimizer = build_optimizer(
+                student_wrapper,
+                lr=stage_lr,
+                weight_decay=args.weight_decay,
+                attn_lr_ratio=args.attn_lr_ratio,
+                use_8bit_adam=args.use_8bit_adam,
+                use_ds_cpu_adam=use_ds_cpu_adam,
+            )
+            # Prepare student_wrapper + optimizer first, then attach lr_scheduler to the underlying optimizer
+            # and step it explicitly on sync_gradients (works for both plain DDP and DeepSpeed without double-stepping).
+            student_wrapper, optimizer = accelerator.prepare(student_wrapper, optimizer)
 
-        ref_model.to(device)
-        sft_model.to(device)
+        # In online KD modes (TAID/AMiD) without L2-SP or self-anchor regularization, ref_model is unused
+        # during the training loop; keep it on CPU (~6.2 GiB VRAM saved per GPU) and move to GPU only for probes.
+        keep_ref_on_cpu = (
+            args.offload_frozen_to_cpu
+            or (
+                args.online_kd_mode != "none"
+                and args.l2_sp_weight <= 0.0
+                and not use_sa_reg
+            )
+        )
+        if not keep_ref_on_cpu:
+            ref_model.to(device)
+        if not args.offload_frozen_to_cpu:
+            sft_model.to(device)
         steps_per_epoch = math.ceil(len(train_loader) / args.gradient_accumulation_steps)
         full_stage_opt_steps = max(steps_per_epoch * eff_epochs, 1)
         total_opt_steps = max(1, int(round(full_stage_opt_steps * stage_step_scale)))
@@ -1371,13 +1468,82 @@ def main() -> None:
                 step_tokens = 0
                 eff_alpha_now = online_t if use_student_as_ref else cur_stage_alpha
 
-                for batch in window:
+                # Lossless CPU-offloaded frozen extraction once per optimizer window (when student grads are freed!)
+                pre_ref_hs: list[torch.Tensor] | None = None
+                pre_sft_hs: list[torch.Tensor] | None = None
+                pre_sa_batch: dict[str, torch.Tensor] | None = None
+                pre_sa_ref_h: torch.Tensor | None = None
+                ref_w_gpu: torch.Tensor | None = None
+                ref_b_gpu: torch.Tensor | None = None
+                sft_w_gpu: torch.Tensor | None = None
+                sft_b_gpu: torch.Tensor | None = None
+                if args.offload_frozen_to_cpu:
+                    need_sft_w = not (args.token_alpha_mode == "fixed" and eff_alpha_now <= 0.0)
+                    need_ref_w = (not use_student_as_ref) and not (args.token_alpha_mode == "fixed" and eff_alpha_now >= 1.0)
+                    if sa_iter is not None:
+                        pre_sa_batch = next(sa_iter)
+                    if need_sft_w:
+                        pre_sft_hs = []
+                        sft_model.to(device)
+                        for wb in window:
+                            w_ids = wb["input_ids"].to(device, non_blocking=True)
+                            w_mask = wb["attention_mask"].to(device, non_blocking=True)
+                            w_vm = wb["labels"][:, 1:].to(device, non_blocking=True) != -100
+                            vh, sw, sb = extract_frozen_hidden_states(sft_model, w_ids, w_mask, w_vm)
+                            pre_sft_hs.append(vh.detach().cpu())
+                            del w_ids, w_mask, w_vm, vh
+                        _, sft_hd = unwrap_backbone_and_head(sft_model)
+                        sft_w_cpu = sft_hd.weight.detach().cpu().clone()
+                        sft_b_cpu = sft_hd.bias.detach().cpu().clone() if getattr(sft_hd, "bias", None) is not None else None
+                        sft_model.to("cpu")
+                        torch.cuda.empty_cache()
+                    else:
+                        sft_w_cpu, sft_b_cpu = None, None
+
+                    if need_ref_w or pre_sa_batch is not None:
+                        pre_ref_hs = [] if need_ref_w else None
+                        ref_model.to(device)
+                        if need_ref_w and pre_ref_hs is not None:
+                            for wb in window:
+                                w_ids = wb["input_ids"].to(device, non_blocking=True)
+                                w_mask = wb["attention_mask"].to(device, non_blocking=True)
+                                w_vm = wb["labels"][:, 1:].to(device, non_blocking=True) != -100
+                                vh, _, _ = extract_frozen_hidden_states(ref_model, w_ids, w_mask, w_vm)
+                                pre_ref_hs.append(vh.detach().cpu())
+                                del w_ids, w_mask, w_vm, vh
+                        if pre_sa_batch is not None:
+                            sa_ids0 = pre_sa_batch["input_ids"].to(device, non_blocking=True)
+                            sa_mask0 = pre_sa_batch["attention_mask"].to(device, non_blocking=True)
+                            sa_vm0 = pre_sa_batch["labels"][:, 1:].to(device, non_blocking=True) != -100
+                            vh_sa, _, _ = extract_frozen_hidden_states(ref_model, sa_ids0, sa_mask0, sa_vm0)
+                            pre_sa_ref_h = vh_sa.detach().cpu()
+                            del sa_ids0, sa_mask0, sa_vm0, vh_sa
+                        _, ref_hd = unwrap_backbone_and_head(ref_model)
+                        ref_w_cpu = ref_hd.weight.detach().cpu().clone()
+                        ref_b_cpu = ref_hd.bias.detach().cpu().clone() if getattr(ref_hd, "bias", None) is not None else None
+                        ref_model.to("cpu")
+                        torch.cuda.empty_cache()
+                    else:
+                        ref_w_cpu, ref_b_cpu = None, None
+
+                    if sft_w_cpu is not None:
+                        sft_w_gpu = sft_w_cpu.to(device)
+                        sft_b_gpu = sft_b_cpu.to(device) if sft_b_cpu is not None else None
+                    if ref_w_cpu is not None:
+                        ref_w_gpu = ref_w_cpu.to(device)
+                        ref_b_gpu = ref_b_cpu.to(device) if ref_b_cpu is not None else None
+
+                for wb_idx, batch in enumerate(window):
                     input_ids = batch["input_ids"].to(device, non_blocking=True)
                     attention_mask = batch["attention_mask"].to(device, non_blocking=True)
                     labels = batch["labels"].to(device, non_blocking=True)
+                    cur_pre_ref = (pre_ref_hs[wb_idx].to(device, non_blocking=True), ref_w_gpu, ref_b_gpu) if (pre_ref_hs is not None and ref_w_gpu is not None) else None
+                    cur_pre_sft = (pre_sft_hs[wb_idx].to(device, non_blocking=True), sft_w_gpu, sft_b_gpu) if (pre_sft_hs is not None and sft_w_gpu is not None) else None
 
                     with accelerator.accumulate(student_wrapper):
-                        do_sa_now = sa_iter is not None and accelerator.sync_gradients
+                        is_last_mb = (wb_idx == len(window) - 1)
+                        do_sync_now = accelerator.sync_gradients if split_offload_opt is None else is_last_mb
+                        do_sa_now = (sa_iter is not None) and do_sync_now
                         if do_sa_now and not is_deepspeed:
                             # Defer DDP allreduce until after self-anchor microbatch so domain activations free first
                             with accelerator.no_sync(student_wrapper):
@@ -1402,19 +1568,24 @@ def main() -> None:
                                         return_sum=True,
                                         use_student_as_ref=use_student_as_ref,
                                         amid_alpha=args.amid_alpha,
+                                        precomputed_ref=cur_pre_ref,
+                                        precomputed_sft=cur_pre_sft,
                                     )
                                 scaled_loss = (
                                     loss_sum * window_scale
                                     if window_scale is not None
                                     else loss_sum / max(n_valid, 1)
                                 )
+                                if split_offload_opt is not None:
+                                    scaled_loss = scaled_loss / float(len(window))
                                 accelerator.backward(scaled_loss)
                             loss_val = float(loss_sum.detach().item())
-                            del loss_sum, scaled_loss, input_ids, attention_mask, labels
-                            sa_batch = next(sa_iter)
+                            del loss_sum, scaled_loss, input_ids, attention_mask, labels, cur_pre_ref, cur_pre_sft
+                            sa_batch = pre_sa_batch if pre_sa_batch is not None else next(sa_iter)
                             sa_ids = sa_batch["input_ids"].to(device, non_blocking=True)
                             sa_mask = sa_batch["attention_mask"].to(device, non_blocking=True)
                             sa_labels = sa_batch["labels"].to(device, non_blocking=True)
+                            cur_pre_sa = (pre_sa_ref_h.to(device, non_blocking=True), ref_w_gpu, ref_b_gpu) if (pre_sa_ref_h is not None and ref_w_gpu is not None) else None
                             with accelerator.autocast():
                                 sa_loss_sum, sa_n_valid = compute_exact_ref_kl_loss(
                                     student_model=student_wrapper,
@@ -1426,13 +1597,15 @@ def main() -> None:
                                     temperature=args.temperature,
                                     logit_chunk_size=args.logit_chunk_size,
                                     return_sum=True,
+                                    precomputed_ref=cur_pre_sa,
                                 )
                             sa_loss_mean = sa_loss_sum / max(sa_n_valid, 1)
-                            scaled_sa_loss = sa_loss_mean * (args.self_anchor_reg_weight * float(grad_accum))
+                            sa_mult = args.self_anchor_reg_weight if split_offload_opt is not None else (args.self_anchor_reg_weight * float(grad_accum))
+                            scaled_sa_loss = sa_loss_mean * sa_mult
                             accelerator.backward(scaled_sa_loss)
                             running_sa_loss_sum += float(sa_loss_sum.detach().item())
                             running_sa_tokens += sa_n_valid
-                            del sa_loss_sum, sa_loss_mean, scaled_sa_loss, sa_ids, sa_mask, sa_labels, sa_batch
+                            del sa_loss_sum, sa_loss_mean, scaled_sa_loss, sa_ids, sa_mask, sa_labels, sa_batch, cur_pre_sa
                         else:
                             with accelerator.autocast():
                                 loss_sum, n_valid = compute_exact_anchored_loss(
@@ -1455,14 +1628,18 @@ def main() -> None:
                                     return_sum=True,
                                     use_student_as_ref=use_student_as_ref,
                                     amid_alpha=args.amid_alpha,
+                                    precomputed_ref=cur_pre_ref,
+                                    precomputed_sft=cur_pre_sft,
                                 )
                             scaled_loss = (
                                 loss_sum * window_scale
                                 if window_scale is not None
                                 else loss_sum / max(n_valid, 1)
                             )
+                            if split_offload_opt is not None:
+                                scaled_loss = scaled_loss / float(len(window))
                             if do_sa_now and is_deepspeed:
-                                sa_batch = next(sa_iter)
+                                sa_batch = pre_sa_batch if pre_sa_batch is not None else next(sa_iter)
                                 sa_ids = sa_batch["input_ids"].to(device, non_blocking=True)
                                 sa_mask = sa_batch["attention_mask"].to(device, non_blocking=True)
                                 sa_labels = sa_batch["labels"].to(device, non_blocking=True)
@@ -1487,8 +1664,8 @@ def main() -> None:
                                 del sa_loss_sum, sa_loss_mean, sa_ids, sa_mask, sa_labels, sa_batch
                             accelerator.backward(scaled_loss)
                             loss_val = float(loss_sum.detach().item())
-                            del loss_sum, scaled_loss, input_ids, attention_mask, labels
-                        if accelerator.sync_gradients and args.l2_sp_weight > 0.0:
+                            del loss_sum, scaled_loss, input_ids, attention_mask, labels, cur_pre_ref, cur_pre_sft
+                        if do_sync_now and args.l2_sp_weight > 0.0:
                             unw_l2 = accelerator.unwrap_model(student_wrapper).model
                             ref_p_map = dict(ref_model.named_parameters()) if args.mode in ("oneshot", "static") else None
                             for pname, param in unw_l2.named_parameters():
@@ -1503,19 +1680,27 @@ def main() -> None:
                                 else:
                                     continue
                                 param.grad.add_(param.detach() - base_t, alpha=args.l2_sp_weight)
-                        if accelerator.sync_gradients:
-                            accelerator.clip_grad_norm_(student_wrapper.parameters(), args.max_grad_norm)
-                        optimizer.step()
-                        if accelerator.sync_gradients:
-                            lr_scheduler.step()
-                        optimizer.zero_grad()
+                        if split_offload_opt is not None:
+                            if do_sync_now:
+                                del ref_w_gpu, ref_b_gpu, sft_w_gpu, sft_b_gpu, pre_ref_hs, pre_sft_hs, pre_sa_ref_h
+                                ref_w_gpu = ref_b_gpu = sft_w_gpu = sft_b_gpu = None
+                                pre_ref_hs = pre_sft_hs = pre_sa_ref_h = None
+                                split_offload_opt.step_with_clip(args.max_grad_norm)
+                                lr_scheduler.step()
+                        else:
+                            if accelerator.sync_gradients:
+                                accelerator.clip_grad_norm_(student_wrapper.parameters(), args.max_grad_norm)
+                            optimizer.step()
+                            if accelerator.sync_gradients:
+                                lr_scheduler.step()
+                            optimizer.zero_grad()
 
                     running_loss_sum += loss_val
                     running_tokens += n_valid
                     step_loss_sum += loss_val
                     step_tokens += n_valid
                     pbar.update(1)
-                    if accelerator.sync_gradients:
+                    if do_sync_now:
                         global_step += 1
                         if use_student_as_ref:
                             step_stats = accelerator.reduce(
@@ -1560,6 +1745,13 @@ def main() -> None:
                 accelerator.wait_for_everyone()
                 if accelerator.is_main_process:
                     unw_mid = accelerator.unwrap_model(student_wrapper).model
+                    ep_ckpt_dir = os.path.join(run_dir, f"epoch_{epoch_num}")
+                    save_checkpoint_with_dtype(unw_mid, tokenizer, ep_ckpt_dir, save_dtype, student_dtype)
+                    if keep_ref_on_cpu:
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        ref_model.to(device)
                     mid_metrics: dict[str, Any] = {
                         "stage": stage_t,
                         "epoch": epoch_num,
@@ -1584,6 +1776,10 @@ def main() -> None:
                     mid_metrics.update(mid_dom)
                     mid_metrics.update(compute_parameter_drift(unw_mid, ref_model))
                     if general_probe_loader is not None:
+                        if keep_ref_on_cpu:
+                            sft_model.to("cpu")
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
                         mid_gen = evaluate_general_probe(
                             student_model=unw_mid,
                             base_model=ref_model,
@@ -1593,11 +1789,15 @@ def main() -> None:
                             logit_chunk_size=args.logit_chunk_size,
                         )
                         mid_metrics.update(mid_gen)
+                    if keep_ref_on_cpu:
+                        ref_model.to("cpu")
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        if general_probe_loader is not None:
+                            sft_model.to(device)
                     with open(metrics_file, "a", encoding="utf-8") as mf:
                         mf.write(json.dumps(mid_metrics) + "\n")
                     accelerator.print(f"[Epoch {epoch_num} Diagnostics] {json.dumps(mid_metrics)}")
-                    ep_ckpt_dir = os.path.join(run_dir, f"epoch_{epoch_num}")
-                    save_checkpoint_with_dtype(unw_mid, tokenizer, ep_ckpt_dir, save_dtype, student_dtype)
                     unw_mid.train()
                 accelerator.wait_for_everyone()
 
@@ -1605,7 +1805,20 @@ def main() -> None:
 
         # 5. Stage-boundary mechanism probes (zero extra GPU VRAM!)
         unwrapped_student = accelerator.unwrap_model(student_wrapper).model
+        if split_offload_opt is not None:
+            split_offload_opt.release()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         if accelerator.is_main_process:
+            if stage_t == eff_stages - 1:
+                final_dir = os.path.join(run_dir, "final_model")
+                save_checkpoint_with_dtype(unwrapped_student, tokenizer, final_dir, save_dtype, student_dtype)
+            if keep_ref_on_cpu and not args.offload_frozen_to_cpu:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                ref_model.to(device)
             stage_metrics: dict[str, Any] = {
                 "stage": stage_t,
                 "mode": args.mode,
@@ -1619,7 +1832,12 @@ def main() -> None:
                 "self_anchor_reg_weight": args.self_anchor_reg_weight,
             }
             if stage_alpha_info is not None:
-                if use_equal_kl_stage:
+                # Ensure ref_model & sft_model are on GPU for stage-alpha solvers (student not loaded yet -> 30.6G for 8B)
+        if args.offload_frozen_to_cpu:
+            ref_model.to(device)
+            sft_model.to(device)
+
+        if use_equal_kl_stage:
                     stage_metrics["stage_kl_delta_target"] = stage_alpha_info["target_kl_delta"]
                     stage_metrics["stage_kl_delta_achieved"] = stage_alpha_info["achieved_kl_delta"]
                     stage_metrics["stage_alpha_clamped"] = stage_alpha_info["clamped"]
@@ -1667,11 +1885,18 @@ def main() -> None:
                 token_alpha_tau=args.token_alpha_tau,
                 token_kl_delta=args.token_kl_delta,
                 base_probe_cache=tmsc_base_cache if use_tmsc_stage else None,
+                offload_models=args.offload_frozen_to_cpu,
             )
             stage_metrics.update(dom_m)
 
             # (b) Temporarily load base weights into ref_model for exact parameter & general-domain drift
-            ref_model.load_state_dict(base_cpu_state, strict=True)
+            if args.offload_frozen_to_cpu:
+                sft_model.to("cpu")
+                torch.cuda.empty_cache()
+                ref_model.load_state_dict(base_cpu_state, strict=True)
+                ref_model.to(device)
+            else:
+                ref_model.load_state_dict(base_cpu_state, strict=True)
             stage_metrics.update(compute_parameter_drift(unwrapped_student, ref_model))
             if use_tmsc_stage and self_anchor_loader is not None:
                 sa_m = evaluate_general_probe(
@@ -1736,10 +1961,11 @@ def main() -> None:
         elif args.mode == "static":
             ref_model.load_state_dict(base_cpu_state, strict=True)
 
-        # Save final model after last stage
+        # Save final model after last stage (already saved before probes above if main process)
         if stage_t == eff_stages - 1 and accelerator.is_main_process:
             final_dir = os.path.join(run_dir, "final_model")
-            save_checkpoint_with_dtype(unwrapped_student, tokenizer, final_dir, save_dtype, student_dtype)
+            if not os.path.isdir(final_dir):
+                save_checkpoint_with_dtype(unwrapped_student, tokenizer, final_dir, save_dtype, student_dtype)
             alpha_summary = ", ".join(f"Stage {i}={a:.4f}" for i, a in enumerate(stage_alpha_history))
             accelerator.print(f"[Summary] Per-stage alpha schedule: {alpha_summary} | final_cum_eta={cur_cum_eta:.4f}")
             accelerator.print(f"[Done] Saved final model to {final_dir}")

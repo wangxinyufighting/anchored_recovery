@@ -397,10 +397,13 @@ def compute_exact_anchored_loss(
     return_sum: bool = False,
     use_student_as_ref: bool = False,
     amid_alpha: float = 0.5,
+    precomputed_ref: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
+    precomputed_sft: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, int]:
     """
     Lossless, memory-efficient Anchored Learning loss:
-    1. Runs frozen ref & SFT backbones sequentially under no_grad (halves peak activation VRAM).
+    1. Runs frozen ref & SFT backbones sequentially under no_grad (halves peak activation VRAM),
+       or consumes precomputed `(valid_h, lm_head_w, lm_head_b)` when frozen models are CPU-offloaded.
        Skips ref_model when use_student_as_ref=True (TAID/AMiD) or alpha>=1.0; skips sft_model when alpha<=0.0.
     2. Invokes `student_model(...)` directly through DDP / DeepSpeed `forward()` when wrapped
        with `AnchoredStudentWrapper`, preserving exact multi-GPU gradient sync and `no_sync()`.
@@ -412,15 +415,23 @@ def compute_exact_anchored_loss(
     valid_targets = shift_labels[valid_mask]  # [N_valid]
     n_valid = int(valid_targets.numel())
 
-    # 1. Frozen reference & SFT backbones sequentially (freed before student activations)
-    need_ref = (not use_student_as_ref) and (ref_model is not None) and not (token_alpha_mode == "fixed" and alpha >= 1.0)
-    need_sft = (sft_model is not None) and not (token_alpha_mode == "fixed" and alpha <= 0.0)
+    # 1. Frozen reference & SFT backbones sequentially (or consume precomputed hidden states)
+    need_ref = (not use_student_as_ref) and (precomputed_ref is not None or ref_model is not None) and not (token_alpha_mode == "fixed" and alpha >= 1.0)
+    need_sft = (precomputed_sft is not None or sft_model is not None) and not (token_alpha_mode == "fixed" and alpha <= 0.0)
     if need_ref:
-        valid_ref_h, r_w, r_b = extract_frozen_hidden_states(ref_model, input_ids, attention_mask, valid_mask)
+        if precomputed_ref is not None:
+            valid_ref_h, r_w, r_b = precomputed_ref
+        else:
+            assert ref_model is not None
+            valid_ref_h, r_w, r_b = extract_frozen_hidden_states(ref_model, input_ids, attention_mask, valid_mask)
     else:
         valid_ref_h, r_w, r_b = None, None, None
     if need_sft:
-        valid_sft_h, t_w, t_b = extract_frozen_hidden_states(sft_model, input_ids, attention_mask, valid_mask)
+        if precomputed_sft is not None:
+            valid_sft_h, t_w, t_b = precomputed_sft
+        else:
+            assert sft_model is not None
+            valid_sft_h, t_w, t_b = extract_frozen_hidden_states(sft_model, input_ids, attention_mask, valid_mask)
     else:
         valid_sft_h, t_w, t_b = None, None, None
 
@@ -457,7 +468,7 @@ def compute_exact_anchored_loss(
 
 def compute_exact_ref_kl_loss(
     student_model: nn.Module,
-    ref_model: nn.Module,
+    ref_model: nn.Module | None,
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
     labels: torch.Tensor,
@@ -465,6 +476,7 @@ def compute_exact_ref_kl_loss(
     temperature: float = 1.0,
     logit_chunk_size: int = 512,
     return_sum: bool = False,
+    precomputed_ref: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, int]:
     """
     Exact full-vocabulary stage-local self-anchor divergence D_beta(p_ref || p_student)
@@ -476,7 +488,11 @@ def compute_exact_ref_kl_loss(
     valid_targets = shift_labels[valid_mask]
     n_valid = int(valid_targets.numel())
 
-    valid_ref_h, r_w, r_b = extract_frozen_hidden_states(ref_model, input_ids, attention_mask, valid_mask)
+    if precomputed_ref is not None:
+        valid_ref_h, r_w, r_b = precomputed_ref
+    else:
+        assert ref_model is not None
+        valid_ref_h, r_w, r_b = extract_frozen_hidden_states(ref_model, input_ids, attention_mask, valid_mask)
 
     unwrapped = student_model.module if hasattr(student_model, "module") else student_model
     runner = student_model if isinstance(unwrapped, AnchoredStudentWrapper) else AnchoredStudentWrapper(student_model)

@@ -1169,7 +1169,7 @@ def solve_stage_alpha_tmsc(
 
             total_tokens += n_valid
     finally:
-        del b_w_gpu, b_b_gpu, r_w_gpu, r_b_gpu, t_w_gpu, t_b_gpu, cached_r_h, cached_t_h
+        del b_w_gpu, b_b_gpu
 
     # 3. Curve reconstruction (origin-consistent general drift prediction)
     denom = max(total_tokens, 1)

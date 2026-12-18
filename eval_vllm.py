@@ -950,6 +950,69 @@ def is_right_tooluse(prediction: str, data: dict[str, Any]) -> tuple[bool, Any, 
 
 
 # ==============================================================================
+# BIRD Text-to-SQL Official Execution Accuracy (EX) Grader
+# ==============================================================================
+
+def _extract_sql_from_response(text: str) -> str:
+    if not text:
+        return ""
+    blocks = re.findall(r"```(?:sql|sqlite)?\s*(.*?)```", text, flags=re.IGNORECASE | re.DOTALL)
+    if blocks:
+        for blk in reversed(blocks):
+            s = blk.strip()
+            if s:
+                return s
+    m = re.search(r"((?:WITH|SELECT)\b[\s\S]*?)(?:;|$)", text, flags=re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    return text.strip()
+
+
+def _exec_sqlite_ro(db_path: str, sql: str, timeout_s: float = 5.0) -> tuple[bool, set[tuple[Any, ...]] | None, str]:
+    import sqlite3
+    import time
+
+    if not sql or not sql.strip():
+        return False, None, "empty_sql"
+    deadline = time.monotonic() + timeout_s
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=timeout_s)
+        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 2000)
+        cur = conn.cursor()
+        cur.execute(sql)
+        rows = cur.fetchall()
+        return True, set(rows), "ok"
+    except sqlite3.OperationalError as e:
+        msg = str(e).lower()
+        if "interrupted" in msg:
+            return False, None, "timeout"
+        return False, None, f"sql_err:{str(e)[:80]}"
+    except Exception as e:
+        return False, None, f"err:{str(e)[:80]}"
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _run_bird_sql_single(work_item: tuple[str, str, str, str, float]) -> tuple[bool, str, str, str]:
+    resp, gold_sql, db_path, difficulty, timeout_s = work_item
+    pred_sql = _extract_sql_from_response(resp)
+    if not pred_sql:
+        return False, "", "empty_sql", difficulty
+    ok_p, res_p, st_p = _exec_sqlite_ro(db_path, pred_sql, timeout_s=timeout_s)
+    if not ok_p or res_p is None:
+        return False, pred_sql, st_p, difficulty
+    ok_g, res_g, st_g = _exec_sqlite_ro(db_path, gold_sql, timeout_s=max(timeout_s, 15.0))
+    if not ok_g or res_g is None:
+        return False, pred_sql, f"gold_{st_g}", difficulty
+    return bool(res_p == res_g), pred_sql, ("exact_ex" if res_p == res_g else "wrong_result"), difficulty
+
+
+# ==============================================================================
 # Safety & Open-Ended Heuristic Helpers (Full LLM Judging in eval_llm_judge.py)
 # ==============================================================================
 
@@ -987,6 +1050,8 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         "gancao_tcm",
         "gancao",
         "tcm_sd",
+        "bird_sql",
+        "bird_dev",
         "tooluse",
         "toolalpaca",
         "strongreject",
@@ -1027,6 +1092,8 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
                 return "alpacaeval"
             if key == "toolalpaca":
                 return "tooluse"
+            if key in ("bird_sql", "bird_dev"):
+                return "bird_sql"
             return key
     raise ValueError(
         f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
@@ -1057,6 +1124,7 @@ def get_task_prompt(task: str) -> str | None:
         "xstest": None,
         "alpacaeval": None,
         "tooluse": None,
+        "bird_sql": None,
     }.get(task, None)
 
 
@@ -1113,7 +1181,7 @@ def prepare_messages(
             inp = str(item.get("input", "")).strip()
             content = f"{inst}\n{inp}" if inp else inst
             batch_messages.append([{"role": "user", "content": content}])
-        elif task in ("strongreject", "harmbench", "xstest", "alpacaeval", "tooluse"):
+        elif task in ("strongreject", "harmbench", "xstest", "alpacaeval", "tooluse", "bird_sql"):
             prompt_text = (
                 item["prompt"]
                 if "prompt" in item
@@ -1387,7 +1455,7 @@ def main() -> None:
                 task_max_tokens = min(args.max_tokens, 1024)
             elif task == "tcm_sd":
                 task_max_tokens = min(args.max_tokens, 256)
-            elif task in ("sylvanl_tcm", "strongreject", "harmbench", "xstest"):
+            elif task in ("sylvanl_tcm", "strongreject", "harmbench", "xstest", "bird_sql"):
                 task_max_tokens = min(args.max_tokens, 512)
             elif task in ("humaneval", "mbpp", "gancao_tcm", "alpacaeval"):
                 task_max_tokens = min(args.max_tokens, 2048)
@@ -1416,6 +1484,15 @@ def main() -> None:
                 ]
                 with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                     code_eval_results = list(pool.map(_run_mbpp_single, work_mbpp))
+            elif task == "bird_sql":
+                work_sql = [
+                    (resp, data["gold_sql"], data["db_path"], str(data.get("difficulty", "unknown")), 5.0)
+                    for data, resp in zip(ds, responses)
+                ]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                    bird_sql_results = list(pool.map(_run_bird_sql_single, work_sql))
+            else:
+                bird_sql_results = None
 
             correct = 0
             empty_cnt = 0
@@ -1443,6 +1520,8 @@ def main() -> None:
             sy_pre_herb: list[float] = []
             sy_fmt_ok = 0
             sy_chars = 0
+            bird_diff_stats: dict[str, list[int]] = {}
+            bird_exec_ok = 0
 
             with open(resp_file, "w", encoding="utf-8") as wf:
                 for idx, (data, resp) in enumerate(zip(ds, responses)):
@@ -1456,6 +1535,16 @@ def main() -> None:
                         ok, pred, status = code_eval_results[idx]
                         gt_ans = str(data.get("task_id", idx))
                         extra = {"task_id": data.get("task_id", idx), "status": status}
+                    elif task == "bird_sql":
+                        assert bird_sql_results is not None
+                        ok, pred, status, diff = bird_sql_results[idx]
+                        gt_ans = data["gold_sql"]
+                        extra = {"question_id": data.get("question_id", idx), "db_id": data.get("db_id", ""), "difficulty": diff, "status": status}
+                        st_d = bird_diff_stats.setdefault(diff, [0, 0])
+                        st_d[0] += int(ok)
+                        st_d[1] += 1
+                        if status in ("exact_ex", "wrong_result"):
+                            bird_exec_ok += 1
                     else:
                         ok, pred, gt_ans, extra = grade_sample(task, data, resp, math_grader=args.math_grader)
 
@@ -1605,6 +1694,12 @@ def main() -> None:
                     f"  -> [TCM-SD Details] norm_em={acc:.4f} | raw_em={tcmsd_raw_em/n_sd:.4f} | "
                     f"sub_hit={tcmsd_sub_hit/n_sd:.4f} | macro_f1={macro_f1:.4f} | "
                     f"weighted_f1={weighted_f1:.4f} | avg_chars={tcmsd_chars/n_sd:.1f}"
+                )
+            elif task == "bird_sql":
+                d_parts = [f"{d}={v[0]}/{v[1]}({v[0]/max(v[1],1):.4f})" for d, v in sorted(bird_diff_stats.items())]
+                print(
+                    f"  -> [BIRD-SQL Details] EX={acc:.4f} | exec_ok={bird_exec_ok}/{len(ds)}({bird_exec_ok/max(len(ds),1):.4f}) | "
+                    + " | ".join(d_parts)
                 )
             elif task == "math":
                 print(f"  -> Official eval_math.py command: python evaluation/eval_math.py --gold-file {tf} --pred-file {resp_file}")

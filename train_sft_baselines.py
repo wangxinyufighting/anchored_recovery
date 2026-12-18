@@ -290,7 +290,7 @@ class CPUOffloadAdamW:
 
         self.gpu_params = [p for p in gpu_params if p.requires_grad]
         total_numel = sum(p.numel() for p in self.gpu_params)
-        half_target = total_numel // 2
+        half_target = total_numel // 4  # Keep 25% (~3.8 GiB) on GPU, stream 75% (~11.4 GiB) -> +3.8 GiB headroom on 8B
         self.params_a: list[torch.nn.Parameter] = []
         self.params_b: list[torch.nn.Parameter] = []
         acc = 0

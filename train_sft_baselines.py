@@ -62,11 +62,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--per_device_train_batch_size", type=int, default=4)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
     parser.add_argument("--max_length", type=int, default=2048)
-    parser.add_argument("--logit_chunk_size", type=int, default=512)
+    parser.add_argument("--max_tokens_per_microbatch", type=int, default=8192, help="Auto-splits rare long batches so no-GC large-bs runs never OOM")
+    parser.add_argument("--logit_chunk_size", type=int, default=1024)
     parser.add_argument("--use_8bit_adam", action="store_true")
     parser.add_argument("--gradient_checkpointing", action="store_true")
     parser.add_argument("--group_by_length", action="store_true")
-    parser.add_argument("--attn_implementation", type=str, default="sdpa", choices=["sdpa", "flash_attention_2", "eager"])
+    parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["sdpa", "flash_attention_2", "eager"])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max_train_samples", type=int, default=0)
 
@@ -101,18 +102,23 @@ def _chunk_ce_dft_kl_step(
     kl_weight: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     z_s = F.linear(s_h_c, s_w, s_b).float()
+    if mode != "kl_sft":
+        nll_tok = F.cross_entropy(z_s, y_c, reduction="none")
+        if mode == "dft":
+            # Wu et al. (2025): stop_grad(p_theta(y_t)) * (-log p_theta(y_t))
+            w_tok = torch.exp(-nll_tok.detach())
+            primary = (w_tok * nll_tok).sum()
+        else:
+            primary = nll_tok.sum()
+        kl_sum = torch.zeros((), device=z_s.device, dtype=torch.float32)
+        return primary, kl_sum
+
     log_p_s = F.log_softmax(z_s, dim=-1)
     nll_tok = -log_p_s.gather(dim=-1, index=y_c.unsqueeze(-1)).squeeze(-1)
-
-    if mode == "dft":
-        # Wu et al. (2025): stop_grad(p_theta(y_t)) * (-log p_theta(y_t))
-        w_tok = torch.exp(-nll_tok.detach())
-        primary = (w_tok * nll_tok).sum()
-    else:
-        primary = nll_tok.sum()
+    primary = nll_tok.sum()
 
     kl_sum = torch.zeros((), device=z_s.device, dtype=torch.float32)
-    if mode == "kl_sft" and r_h_c is not None and r_w is not None and kl_weight > 0.0:
+    if r_h_c is not None and r_w is not None and kl_weight > 0.0:
         with torch.no_grad():
             z_r = F.linear(r_h_c, r_w, r_b).float()
             log_p_r = F.log_softmax(z_r, dim=-1)
@@ -130,15 +136,16 @@ def compute_chunked_sft_loss(
     labels: torch.Tensor,
     mode: str,
     kl_weight: float = 0.0,
-    logit_chunk_size: int = 512,
-) -> tuple[torch.Tensor, float, float]:
+    logit_chunk_size: int = 1024,
+    use_logit_checkpoint: bool = False,
+) -> tuple[torch.Tensor, float, float, int]:
     shift_labels = labels[:, 1:]
     valid_mask = shift_labels != -100
     valid_targets = shift_labels[valid_mask]
     n_valid = int(valid_targets.numel())
     if n_valid == 0:
         zero = next(model.parameters()).sum() * 0.0
-        return zero, 0.0, 0.0
+        return zero, 0.0, 0.0, 0
 
     r_h_valid = None
     r_w, r_b = None, None
@@ -159,12 +166,13 @@ def compute_chunked_sft_loss(
     tot_primary = torch.zeros((), device=s_h_valid.device, dtype=torch.float32)
     tot_kl = torch.zeros((), device=s_h_valid.device, dtype=torch.float32)
 
+    do_ckpt = s_h_valid.requires_grad and (use_logit_checkpoint or mode == "kl_sft" or n_valid > logit_chunk_size)
     for c0 in range(0, n_valid, logit_chunk_size):
         c1 = min(c0 + logit_chunk_size, n_valid)
         sh_c = s_h_valid[c0:c1]
         rh_c = r_h_valid[c0:c1] if r_h_valid is not None else None
         y_c = valid_targets[c0:c1]
-        if s_h_valid.requires_grad:
+        if do_ckpt:
             p_sum, k_sum = checkpoint(
                 _chunk_ce_dft_kl_step,
                 sh_c, s_w, s_b, rh_c, r_w, r_b, y_c, mode, kl_weight,
@@ -178,7 +186,7 @@ def compute_chunked_sft_loss(
     loss_ce = tot_primary / n_valid
     loss_kl = tot_kl / n_valid
     total = loss_ce + (kl_weight * loss_kl if mode == "kl_sft" else 0.0)
-    return total, float(loss_ce.detach().item()), float(loss_kl.detach().item())
+    return total, float(loss_ce.detach().item()), float(loss_kl.detach().item()), n_valid
 
 
 def estimate_diagonal_fisher(
@@ -222,7 +230,7 @@ def estimate_diagonal_fisher(
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         attention_mask = batch["attention_mask"].to(device, non_blocking=True)
         labels = batch["labels"].to(device, non_blocking=True)
-        loss, _, _ = compute_chunked_sft_loss(
+        loss, _, _, _ = compute_chunked_sft_loss(
             model, None, input_ids, attention_mask, labels, mode="sft", logit_chunk_size=logit_chunk_size
         )
         loss.backward()
@@ -464,28 +472,40 @@ def main() -> None:
                 input_ids = batch["input_ids"].to(device, non_blocking=True)
                 attention_mask = batch["attention_mask"].to(device, non_blocking=True)
                 labels = batch["labels"].to(device, non_blocking=True)
-                loss, ce_v, kl_v = compute_chunked_sft_loss(
-                    model,
-                    base_model,
-                    input_ids,
-                    attention_mask,
-                    labels,
-                    mode=args.method,
-                    kl_weight=args.kl_weight,
-                    logit_chunk_size=args.logit_chunk_size,
-                )
+
+                B_cur, L_cur = input_ids.shape
+                if args.max_tokens_per_microbatch > 0 and B_cur > 1 and (B_cur * L_cur) > args.max_tokens_per_microbatch:
+                    sub_bs = max(1, args.max_tokens_per_microbatch // max(L_cur, 1))
+                else:
+                    sub_bs = B_cur
+
+                tot_valid_b = max(int((labels[:, 1:] != -100).sum().item()), 1)
+                ce_v, kl_v = 0.0, 0.0
+                for s0 in range(0, B_cur, sub_bs):
+                    s1 = min(s0 + sub_bs, B_cur)
+                    sub_loss, sub_ce, sub_kl, sub_n = compute_chunked_sft_loss(
+                        model,
+                        base_model,
+                        input_ids[s0:s1],
+                        attention_mask[s0:s1],
+                        labels[s0:s1],
+                        mode=args.method,
+                        kl_weight=args.kl_weight,
+                        logit_chunk_size=args.logit_chunk_size,
+                        use_logit_checkpoint=args.gradient_checkpointing,
+                    )
+                    if sub_n > 0:
+                        w_sub = sub_n / tot_valid_b
+                        accelerator.backward(sub_loss * (w_sub / args.gradient_accumulation_steps))
+                        ce_v += sub_ce * w_sub
+                        kl_v += sub_kl * w_sub
+
                 ewc_v = 0.0
                 if args.method == "ewc" and base_snap_ewc is not None and fisher_ewc is not None and args.ewc_weight > 0.0:
-                    # Apply EWC once per optimizer step (on sync microbatch) to avoid GA multiplication overhead
                     if is_sync:
                         ewc_pen = compute_ewc_penalty(model, base_snap_ewc, fisher_ewc)
                         ewc_v = float((args.ewc_weight * ewc_pen).detach().item())
-                        scaled_loss = (loss / args.gradient_accumulation_steps) + args.ewc_weight * ewc_pen
-                    else:
-                        scaled_loss = loss / args.gradient_accumulation_steps
-                else:
-                    scaled_loss = loss / args.gradient_accumulation_steps
-                accelerator.backward(scaled_loss)
+                        accelerator.backward(args.ewc_weight * ewc_pen)
 
             acc_ce += ce_v
             acc_kl += kl_v

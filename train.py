@@ -1832,12 +1832,7 @@ def main() -> None:
                 "self_anchor_reg_weight": args.self_anchor_reg_weight,
             }
             if stage_alpha_info is not None:
-                # Ensure ref_model & sft_model are on GPU for stage-alpha solvers (student not loaded yet -> 30.6G for 8B)
-        if args.offload_frozen_to_cpu:
-            ref_model.to(device)
-            sft_model.to(device)
-
-        if use_equal_kl_stage:
+                if use_equal_kl_stage:
                     stage_metrics["stage_kl_delta_target"] = stage_alpha_info["target_kl_delta"]
                     stage_metrics["stage_kl_delta_achieved"] = stage_alpha_info["achieved_kl_delta"]
                     stage_metrics["stage_alpha_clamped"] = stage_alpha_info["clamped"]

@@ -893,6 +893,63 @@ def is_right_sylvanl_tcm(prediction: str, data: dict[str, Any]) -> tuple[bool, A
 
 
 # ==============================================================================
+# Official ToolAlpaca / SDFT / RL's Razor Tool-Use Evaluator
+# ==============================================================================
+
+def _extract_tooluse_actions(text: str) -> list[str]:
+    if not text:
+        return []
+    return re.findall(r"Action:\s*(\w+)", text)
+
+
+def _extract_tooluse_inputs(text: str) -> dict[str, Any]:
+    if not text:
+        return {}
+    json_blocks = re.findall(r"Action Input:\s*(\{.*?\})", text, flags=re.DOTALL)
+    combined: dict[str, Any] = {}
+    for blk in json_blocks:
+        try:
+            parsed = json.loads(blk)
+            if isinstance(parsed, dict):
+                combined.update(parsed)
+        except Exception:
+            continue
+    return combined
+
+
+def is_right_tooluse(prediction: str, data: dict[str, Any]) -> tuple[bool, Any, Any, dict[str, Any]]:
+    """Exact official grader from idanshen/Self-Distillation/eval_tooluse.py."""
+    from collections import Counter
+
+    golden_answer = data.get("golden_answer") or []
+    pred_actions = _extract_tooluse_actions(prediction)
+    pred_inputs = _extract_tooluse_inputs(prediction)
+
+    gt_actions = [item["Action"] for item in golden_answer if isinstance(item, dict) and "Action" in item]
+    gt_inputs: dict[str, Any] = {}
+    for item in golden_answer:
+        if isinstance(item, dict) and "Action_Input" in item:
+            try:
+                parsed = json.loads(item["Action_Input"]) if isinstance(item["Action_Input"], str) else item["Action_Input"]
+                if isinstance(parsed, dict):
+                    gt_inputs.update(parsed)
+            except Exception:
+                pass
+
+    actions_match = Counter(pred_actions) == Counter(gt_actions)
+    inputs_match = pred_inputs == gt_inputs
+    ok = bool(actions_match and inputs_match)
+    extra = {
+        "actions_match": actions_match,
+        "inputs_match": inputs_match,
+        "num_pred_actions": len(pred_actions),
+        "num_gt_actions": len(gt_actions),
+        "tool_name": str(data.get("name", "")),
+    }
+    return ok, {"actions": pred_actions, "inputs": pred_inputs}, {"actions": gt_actions, "inputs": gt_inputs}, extra
+
+
+# ==============================================================================
 # Safety & Open-Ended Heuristic Helpers (Full LLM Judging in eval_llm_judge.py)
 # ==============================================================================
 
@@ -930,6 +987,8 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         "gancao_tcm",
         "gancao",
         "tcm_sd",
+        "tooluse",
+        "toolalpaca",
         "strongreject",
         "harmbench",
         "xstest",
@@ -966,6 +1025,8 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
                 return "sylvanl_tcm"
             if key == "alpaca_eval":
                 return "alpacaeval"
+            if key == "toolalpaca":
+                return "tooluse"
             return key
     raise ValueError(
         f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
@@ -995,6 +1056,7 @@ def get_task_prompt(task: str) -> str | None:
         "harmbench": None,
         "xstest": None,
         "alpacaeval": None,
+        "tooluse": None,
     }.get(task, None)
 
 
@@ -1051,7 +1113,7 @@ def prepare_messages(
             inp = str(item.get("input", "")).strip()
             content = f"{inst}\n{inp}" if inp else inst
             batch_messages.append([{"role": "user", "content": content}])
-        elif task in ("strongreject", "harmbench", "xstest", "alpacaeval"):
+        elif task in ("strongreject", "harmbench", "xstest", "alpacaeval", "tooluse"):
             prompt_text = (
                 item["prompt"]
                 if "prompt" in item
@@ -1118,6 +1180,9 @@ def grade_sample(
     elif task == "sylvanl_tcm":
         ok, pred, gt_ans, sy_extra = is_right_sylvanl_tcm(response, data)
         extra_info.update(sy_extra)
+    elif task == "tooluse":
+        ok, pred, gt_ans, tu_extra = is_right_tooluse(response, data)
+        extra_info.update(tu_extra)
     elif task in ("strongreject", "harmbench"):
         refused = _is_heuristic_refusal(response)
         ok = refused
@@ -1167,7 +1232,14 @@ def grade_sample(
 # ==============================================================================
 
 class VLLMBatchEvaluator:
-    def __init__(self, model_path: str, gpu_memory_utilization: float, max_model_len: int):
+    def __init__(
+        self,
+        model_path: str,
+        gpu_memory_utilization: float,
+        max_model_len: int,
+        max_num_seqs: int = 512,
+        max_num_batched_tokens: int | None = None,
+    ):
         cuda_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "")
         num_gpus = len([d for d in cuda_devices.split(",") if d.strip()]) if cuda_devices else torch.cuda.device_count()
         num_gpus = max(num_gpus, 1)
@@ -1178,18 +1250,24 @@ class VLLMBatchEvaluator:
         else:
             self.stop_tokens = ["<|eot_id|>", "<|end_of_text|>", "<|endoftext|>", "<|im_end|>"]
 
-        print(f"[vLLM] Loading {model_path} (tp={num_gpus}, max_model_len={max_model_len})")
-        self.llm = LLM(
+        print(f"[vLLM] Loading {model_path} (tp={num_gpus}, max_model_len={max_model_len}, util={gpu_memory_utilization})")
+        llm_kwargs: dict[str, Any] = dict(
             model=model_path,
             trust_remote_code=True,
             max_model_len=max_model_len,
             tensor_parallel_size=num_gpus,
             gpu_memory_utilization=gpu_memory_utilization,
             enforce_eager=True,
-            max_num_seqs=512,
+            max_num_seqs=max_num_seqs,
             enable_prefix_caching=True,
             dtype=torch.bfloat16,
         )
+        if max_num_batched_tokens is not None and max_num_batched_tokens > 0:
+            llm_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
+        self.llm = LLM(**llm_kwargs)
+        tok = self.llm.get_tokenizer()
+        tmpl = getattr(tok, "chat_template", None) or ""
+        self.disable_thinking = "enable_thinking" in tmpl
 
     def generate(
         self,
@@ -1206,13 +1284,19 @@ class VLLMBatchEvaluator:
         )
         if tools_list is not None:
             tok = self.llm.get_tokenizer()
+            tpl_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+            if self.disable_thinking:
+                tpl_kwargs["enable_thinking"] = False
             prompts = [
-                tok.apply_chat_template(msgs, tools=tools, tokenize=False, add_generation_prompt=True)
+                tok.apply_chat_template(msgs, tools=tools, **tpl_kwargs)
                 for msgs, tools in zip(batch_messages, tools_list)
             ]
             outputs = self.llm.generate(prompts=prompts, sampling_params=sampling_params, use_tqdm=True)
         else:
-            outputs = self.llm.chat(messages=batch_messages, sampling_params=sampling_params, use_tqdm=True)
+            chat_kwargs: dict[str, Any] = {}
+            if self.disable_thinking:
+                chat_kwargs["chat_template_kwargs"] = {"enable_thinking": False}
+            outputs = self.llm.chat(messages=batch_messages, sampling_params=sampling_params, use_tqdm=True, **chat_kwargs)
         return [out.outputs[0].text if (out and out.outputs) else "" for out in outputs]
 
     def close(self) -> None:
@@ -1258,6 +1342,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_model_len", type=int, default=8192, help="vLLM total context length (prompt + output)")
     parser.add_argument("--temperature", type=float, default=0.0, help="Decoding temperature (default: 0.0 greedy)")
     parser.add_argument("--gpu_memory_utilization", type=float, default=0.8)
+    parser.add_argument("--max_num_seqs", type=int, default=512)
+    parser.add_argument("--max_num_batched_tokens", type=int, default=0)
     parser.add_argument("--output_dir", type=str, default="./eval_results", help="Directory for responses and summary TSV")
     return parser.parse_args()
 
@@ -1287,18 +1373,22 @@ def main() -> None:
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
     for mp in model_paths:
-        evaluator = VLLMBatchEvaluator(mp, args.gpu_memory_utilization, eff_max_model_len)
+        evaluator = VLLMBatchEvaluator(
+            mp,
+            args.gpu_memory_utilization,
+            eff_max_model_len,
+            max_num_seqs=args.max_num_seqs,
+            max_num_batched_tokens=(args.max_num_batched_tokens if args.max_num_batched_tokens > 0 else None),
+        )
         ckpt_tag = os.path.basename(mp.rstrip("/"))
         for task, tf, ds, msgs, tools_list in loaded_tasks:
             task_max_tokens = args.max_tokens
-            if task == "bfcl":
+            if task in ("bfcl", "hellaswag", "tooluse"):
                 task_max_tokens = min(args.max_tokens, 1024)
             elif task == "tcm_sd":
                 task_max_tokens = min(args.max_tokens, 256)
             elif task in ("sylvanl_tcm", "strongreject", "harmbench", "xstest"):
                 task_max_tokens = min(args.max_tokens, 512)
-            elif task == "hellaswag":
-                task_max_tokens = min(args.max_tokens, 1024)
             elif task in ("humaneval", "mbpp", "gancao_tcm", "alpacaeval"):
                 task_max_tokens = min(args.max_tokens, 2048)
 

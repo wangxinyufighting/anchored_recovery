@@ -67,6 +67,19 @@ def load_raw_records(
     return records
 
 
+def apply_chat_template_safe(
+    tokenizer: PreTrainedTokenizerBase,
+    messages: list[dict[str, str]],
+    add_generation_prompt: bool = False,
+) -> str:
+    """Applies chat template with enable_thinking=False for Qwen3-style thinking templates."""
+    tmpl = getattr(tokenizer, "chat_template", None) or ""
+    kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": add_generation_prompt}
+    if "enable_thinking" in tmpl:
+        kwargs["enable_thinking"] = False
+    return tokenizer.apply_chat_template(messages, **kwargs)
+
+
 def tokenize_messages(
     messages: list[dict[str, str]],
     tokenizer: PreTrainedTokenizerBase,
@@ -78,11 +91,11 @@ def tokenize_messages(
         raise ValueError("Each record must end with an assistant message.")
 
     prompt_msgs = messages[:-1]
-    formatted_prompt = tokenizer.apply_chat_template(
-        prompt_msgs, tokenize=False, add_generation_prompt=True
+    formatted_prompt = apply_chat_template_safe(
+        tokenizer, prompt_msgs, add_generation_prompt=True
     )
-    formatted_full = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=False
+    formatted_full = apply_chat_template_safe(
+        tokenizer, messages, add_generation_prompt=False
     )
 
     tok_full = tokenizer(
@@ -462,9 +475,9 @@ def synthesize_base_self_anchor_probe(
 
                 # Turn 2: generate native assistant response
                 asst_prompts = [
-                    tokenizer.apply_chat_template(
+                    apply_chat_template_safe(
+                        tokenizer,
                         [{"role": "user", "content": u_text}],
-                        tokenize=False,
                         add_generation_prompt=True,
                     )
                     for _, u_text in valid_queries

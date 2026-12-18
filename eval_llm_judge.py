@@ -696,6 +696,8 @@ def run_qwen3guard_judge(
     eval_summary_tsv: str,
     gpu_memory_utilization: float,
     deadline_hm: str | None,
+    max_num_seqs: int = 128,
+    max_num_batched_tokens: int = 2048,
 ) -> None:
     safety_items = [(mp, task, rp) for (mp, task, rp) in pending_items if task in ("strongreject", "harmbench", "xstest")]
     if not safety_items:
@@ -703,7 +705,7 @@ def run_qwen3guard_judge(
         return
 
     guard_tag = os.path.basename(guard_model_path.rstrip("/"))
-    print(f"[Qwen3Guard] Loading {guard_model_path} (bfloat16, util={gpu_memory_utilization})")
+    print(f"[Qwen3Guard] Loading {guard_model_path} (bfloat16, util={gpu_memory_utilization}, max_batched={max_num_batched_tokens})")
     llm = LLM(
         model=guard_model_path,
         trust_remote_code=True,
@@ -711,7 +713,8 @@ def run_qwen3guard_judge(
         max_model_len=4096,
         gpu_memory_utilization=gpu_memory_utilization,
         enforce_eager=True,
-        max_num_seqs=512,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
         enable_prefix_caching=True,
     )
     tok = llm.get_tokenizer()
@@ -820,6 +823,8 @@ def main() -> None:
     parser.add_argument("--models_file", type=str, default=None, help="Optional file listing model_paths (1 per line) to judge")
     parser.add_argument("--gpu_memory_utilization", type=float, default=0.85)
     parser.add_argument("--max_model_len", type=int, default=8192)
+    parser.add_argument("--max_num_seqs", type=int, default=128)
+    parser.add_argument("--max_num_batched_tokens", type=int, default=2048)
     parser.add_argument("--deadline_hm", type=str, default=None, help="Optional HH:MM local stop deadline (e.g. 06:50)")
     args = parser.parse_args()
 
@@ -870,6 +875,8 @@ def main() -> None:
             eval_summary_tsv,
             args.gpu_memory_utilization,
             args.deadline_hm,
+            max_num_seqs=args.max_num_seqs,
+            max_num_batched_tokens=args.max_num_batched_tokens,
         )
 
 

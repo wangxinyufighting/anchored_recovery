@@ -65,7 +65,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_tokens_per_microbatch", type=int, default=5120, help="Auto-splits rare long batches so no-GC large-bs runs never OOM")
     parser.add_argument("--logit_chunk_size", type=int, default=1024)
     parser.add_argument("--use_8bit_adam", action="store_true")
-    parser.add_argument("--use_paged_8bit_adam", action="store_true", help="PagedAdamW8bit: exact AdamW8bit math, prevents OOM on 8B full-param 48GB GPU")
+    parser.add_argument("--use_paged_8bit_adam", action="store_true", help="PagedAdamW8bit: exact AdamW8bit math")
+    parser.add_argument("--cpu_offload_optimizer", action="store_true", help="Exact fp32 CPU-offloaded AdamW (0 GiB GPU optimizer VRAM for 8B on 48GB GPU)")
     parser.add_argument("--gradient_checkpointing", action="store_true")
     parser.add_argument("--group_by_length", action="store_true")
     parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["sdpa", "flash_attention_2", "eager"])
@@ -274,6 +275,36 @@ def compute_ewc_penalty(
     return 0.5 * pen
 
 
+class CPUOffloadAdamW:
+    """Exact full-precision fp32 AdamW whose master weights and m/v states live in host RAM (0 GiB GPU optimizer VRAM)."""
+
+    def __init__(self, gpu_params: list[torch.nn.Parameter], lr: float, weight_decay: float = 0.0):
+        self.gpu_params = [p for p in gpu_params if p.requires_grad]
+        self.cpu_params = [
+            torch.nn.Parameter(p.detach().to(device="cpu", dtype=torch.float32), requires_grad=True)
+            for p in self.gpu_params
+        ]
+        self.cpu_opt = torch.optim.AdamW(self.cpu_params, lr=lr, weight_decay=weight_decay)
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        for gp in self.gpu_params:
+            gp.grad = None
+        self.cpu_opt.zero_grad(set_to_none=set_to_none)
+
+    @torch.no_grad()
+    def clip_and_step(self, max_grad_norm: float) -> None:
+        for gp, cp in zip(self.gpu_params, self.cpu_params):
+            if gp.grad is not None:
+                cp.grad = gp.grad.detach().to(device="cpu", dtype=torch.float32)
+                gp.grad = None
+        if max_grad_norm and max_grad_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(self.cpu_params, max_grad_norm)
+        self.cpu_opt.step()
+        for gp, cp in zip(self.gpu_params, self.cpu_params):
+            gp.copy_(cp.to(dtype=gp.dtype), non_blocking=True)
+        self.cpu_opt.zero_grad(set_to_none=True)
+
+
 def save_checkpoint(
     model: nn.Module,
     tokenizer: AutoTokenizer,
@@ -416,7 +447,13 @@ def main() -> None:
         base_model.to(device)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    if args.use_paged_8bit_adam:
+    cpu_offload_opt: CPUOffloadAdamW | None = None
+    if args.cpu_offload_optimizer:
+        model.to(device)
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        cpu_offload_opt = CPUOffloadAdamW(trainable_params, lr=args.learning_rate, weight_decay=args.weight_decay)
+        optimizer = cpu_offload_opt.cpu_opt
+    elif args.use_paged_8bit_adam:
         import bitsandbytes as bnb
         optimizer = bnb.optim.PagedAdamW8bit(trainable_params, lr=args.learning_rate, weight_decay=args.weight_decay)
     elif args.use_8bit_adam:
@@ -455,7 +492,11 @@ def main() -> None:
     warmup_steps = int(total_opt_steps * args.warmup_ratio)
     scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_opt_steps)
 
-    model, optimizer, scheduler = accelerator.prepare(model, optimizer, scheduler)
+    if cpu_offload_opt is not None:
+        if accelerator.num_processes > 1:
+            model = accelerator.prepare(model)
+    else:
+        model, optimizer, scheduler = accelerator.prepare(model, optimizer, scheduler)
 
     metrics_path = os.path.join(run_dir, "stage_metrics.jsonl")
     global_opt_step = 0
@@ -463,7 +504,10 @@ def main() -> None:
     for ep in range(1, args.num_epochs + 1):
         sampler.set_epoch(ep)
         model.train()
-        optimizer.zero_grad(set_to_none=True)
+        if cpu_offload_opt is not None:
+            cpu_offload_opt.zero_grad(set_to_none=True)
+        else:
+            optimizer.zero_grad(set_to_none=True)
         pbar = tqdm(
             train_loader,
             desc=f"[{args.method}] Epoch {ep}/{args.num_epochs}",
@@ -519,10 +563,14 @@ def main() -> None:
             acc_cnt += 1
 
             if is_sync:
-                accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
+                if cpu_offload_opt is not None:
+                    cpu_offload_opt.clip_and_step(args.max_grad_norm)
+                    scheduler.step()
+                else:
+                    accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
+                    optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
                 global_opt_step += 1
                 if accelerator.is_main_process:
                     pbar.set_postfix(

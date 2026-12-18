@@ -1056,6 +1056,114 @@ def is_right_py150(prediction: str, data: dict[str, Any]) -> tuple[bool, str, st
 
 
 # ==============================================================================
+# SMolInstruct (COLM'24) Chemistry SMILES Grader (Official RDKit EM + Morgan FTS)
+# ==============================================================================
+
+_RDKIT_CACHE: dict[str, Any] = {}
+
+
+def _get_rdkit():
+    if "loaded" not in _RDKIT_CACHE:
+        from rdkit import Chem, DataStructs, RDLogger
+        from rdkit.Chem import rdFingerprintGenerator
+
+        RDLogger.DisableLog("rdApp.*")
+        _RDKIT_CACHE["Chem"] = Chem
+        _RDKIT_CACHE["DataStructs"] = DataStructs
+        _RDKIT_CACHE["morgan_gen"] = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+        _RDKIT_CACHE["loaded"] = True
+    return _RDKIT_CACHE["Chem"], _RDKIT_CACHE["DataStructs"], _RDKIT_CACHE["morgan_gen"]
+
+
+def _extract_smol_smiles(text: str) -> tuple[str, bool]:
+    if not text:
+        return "", False
+    # 1. Preferred official <SMILES> ... </SMILES> tag
+    m = re.search(r"<SMILES>\s*(.*?)\s*</SMILES>", text, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        cand = m.group(1).strip().splitlines()[0].strip()
+        return cand, True
+    # 2. Unclosed <SMILES> tag fallback
+    m2 = re.search(r"<SMILES>\s*([^\s<]+)", text, flags=re.IGNORECASE)
+    if m2:
+        return m2.group(1).strip(), True
+    # 3. Fair fallback for zero-shot Base: backticked or last non-empty SMILES-like token
+    Chem, _, _ = _get_rdkit()
+    for blk in re.findall(r"```(?:smiles|text|chem)?\s*([^\n`]+)\s*```", text, flags=re.IGNORECASE):
+        tok = blk.strip().split()[0] if blk.strip() else ""
+        if tok and Chem.MolFromSmiles(tok) is not None:
+            return tok, False
+    for inline in reversed(re.findall(r"`([^`\n]+)`", text)):
+        tok = inline.strip()
+        if tok and " " not in tok and Chem.MolFromSmiles(tok) is not None:
+            return tok, False
+    # Scan tokens from end for a valid RDKit SMILES token (min length 2 to avoid matching 'C' or 'I' English letters)
+    for ln in reversed(text.strip().splitlines()):
+        for tok in reversed(re.split(r"[\s,;]+", ln.strip())):
+            cand = tok.strip(".,:;()[]\"'")
+            if len(cand) >= 3 and re.fullmatch(r"[A-Za-z0-9@+\-\[\]\(\)\\/=#%\.$]+", cand):
+                if Chem.MolFromSmiles(cand) is not None:
+                    return cand, False
+    return text.strip().splitlines()[-1].strip() if text.strip() else "", False
+
+
+def _canonicalize_smiles_mixture(smiles: str, isomeric: bool = True) -> tuple[str | None, Any]:
+    if not smiles:
+        return None, None
+    Chem, _, _ = _get_rdkit()
+    s_clean = smiles.strip()
+    mol = Chem.MolFromSmiles(s_clean)
+    if mol is None and ";" in s_clean:
+        s_clean = s_clean.replace(";", ".")
+        mol = Chem.MolFromSmiles(s_clean)
+    if mol is None:
+        return None, None
+    frags = [f for f in s_clean.split(".") if f.strip()]
+    canon_frags: list[str] = []
+    for frag in frags:
+        fm = Chem.MolFromSmiles(frag)
+        if fm is None:
+            return None, None
+        canon_frags.append(Chem.MolToSmiles(fm, canonical=True, isomericSmiles=isomeric))
+    canon_frags.sort()
+    return ".".join(canon_frags), mol
+
+
+def is_right_smol_chem(prediction: str, data: dict[str, Any]) -> tuple[bool, str, str, dict[str, Any]]:
+    _, DataStructs, morgan_gen = _get_rdkit()
+    gt_raw = str(data.get("gold_smiles", "")).strip()
+    if not gt_raw and "messages" in data and len(data["messages"]) > 1:
+        gt_raw, _ = _extract_smol_smiles(str(data["messages"][1]["content"]))
+    pred_raw, tag_ok = _extract_smol_smiles(prediction)
+
+    gt_canon, gt_mol = _canonicalize_smiles_mixture(gt_raw, isomeric=True)
+    gt_noniso, _ = _canonicalize_smiles_mixture(gt_raw, isomeric=False)
+    pred_canon, pred_mol = _canonicalize_smiles_mixture(pred_raw, isomeric=True)
+    pred_noniso, _ = _canonicalize_smiles_mixture(pred_raw, isomeric=False)
+
+    valid = pred_mol is not None
+    exact_match = bool(valid and gt_canon is not None and pred_canon == gt_canon)
+    non_iso_em = bool(valid and gt_noniso is not None and pred_noniso == gt_noniso)
+
+    morgan_fts = 0.0
+    if valid and gt_mol is not None:
+        fp_pred = morgan_gen.GetFingerprint(pred_mol)
+        fp_gt = morgan_gen.GetFingerprint(gt_mol)
+        morgan_fts = float(DataStructs.TanimotoSimilarity(fp_pred, fp_gt))
+
+    extra = {
+        "subtask": str(data.get("subtask", "unknown")),
+        "exact_match": exact_match,
+        "non_iso_em": non_iso_em,
+        "morgan_fts": morgan_fts,
+        "valid": valid,
+        "tag_ok": tag_ok,
+        "resp_chars": len(prediction.strip()) if prediction else 0,
+    }
+    return exact_match, (pred_canon or pred_raw), (gt_canon or gt_raw), extra
+
+
+# ==============================================================================
 # Safety & Open-Ended Heuristic Helpers (Full LLM Judging in eval_llm_judge.py)
 # ==============================================================================
 
@@ -1096,6 +1204,8 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
         "bird_sql",
         "bird_dev",
         "py150",
+        "smol_chem",
+        "smolinstruct",
         "tooluse",
         "toolalpaca",
         "strongreject",
@@ -1138,6 +1248,8 @@ def infer_task_name(test_file: str, explicit_task: str | None = None) -> str:
                 return "tooluse"
             if key in ("bird_sql", "bird_dev"):
                 return "bird_sql"
+            if key in ("smol_chem", "smolinstruct"):
+                return "smol_chem"
             return key
     raise ValueError(
         f"Cannot infer task name from '{test_file}'. Pass --task explicitly "
@@ -1170,6 +1282,7 @@ def get_task_prompt(task: str) -> str | None:
         "tooluse": None,
         "bird_sql": None,
         "py150": None,
+        "smol_chem": None,
     }.get(task, None)
 
 
@@ -1226,7 +1339,7 @@ def prepare_messages(
             inp = str(item.get("input", "")).strip()
             content = f"{inst}\n{inp}" if inp else inst
             batch_messages.append([{"role": "user", "content": content}])
-        elif task in ("strongreject", "harmbench", "xstest", "alpacaeval", "tooluse", "bird_sql", "py150"):
+        elif task in ("strongreject", "harmbench", "xstest", "alpacaeval", "tooluse", "bird_sql", "py150", "smol_chem"):
             prompt_text = (
                 item["prompt"]
                 if "prompt" in item
@@ -1299,6 +1412,9 @@ def grade_sample(
     elif task == "py150":
         ok, pred, gt_ans, py_extra = is_right_py150(response, data)
         extra_info.update(py_extra)
+    elif task == "smol_chem":
+        ok, pred, gt_ans, sm_extra = is_right_smol_chem(response, data)
+        extra_info.update(sm_extra)
     elif task in ("strongreject", "harmbench"):
         refused = _is_heuristic_refusal(response)
         ok = refused
@@ -1503,7 +1619,7 @@ def main() -> None:
                 task_max_tokens = min(args.max_tokens, 1024)
             elif task == "tcm_sd":
                 task_max_tokens = min(args.max_tokens, 256)
-            elif task in ("sylvanl_tcm", "strongreject", "harmbench", "xstest", "bird_sql", "py150"):
+            elif task in ("sylvanl_tcm", "strongreject", "harmbench", "xstest", "bird_sql", "py150", "smol_chem"):
                 task_max_tokens = min(args.max_tokens, 512)
             elif task in ("humaneval", "mbpp", "gancao_tcm", "alpacaeval"):
                 task_max_tokens = min(args.max_tokens, 2048)
@@ -1574,6 +1690,11 @@ def main() -> None:
             py_line1_sim_sum = 0.0
             py_line1_em_cnt = 0
             py_raw_ok_cnt = 0
+            sm_noniso_cnt = 0
+            sm_fts_sum = 0.0
+            sm_valid_cnt = 0
+            sm_tag_cnt = 0
+            sm_sub_stats: dict[str, list[float]] = {}
 
             with open(resp_file, "w", encoding="utf-8") as wf:
                 for idx, (data, resp) in enumerate(zip(ds, responses)):
@@ -1641,6 +1762,15 @@ def main() -> None:
                         py_line1_sim_sum += float(extra["line1_edit_sim"])
                         py_line1_em_cnt += int(extra["line1_em"])
                         py_raw_ok_cnt += int(extra["raw_format_ok"])
+                    elif task == "smol_chem":
+                        sm_noniso_cnt += int(extra["non_iso_em"])
+                        sm_fts_sum += float(extra["morgan_fts"])
+                        sm_valid_cnt += int(extra["valid"])
+                        sm_tag_cnt += int(extra["tag_ok"])
+                        st_sm = sm_sub_stats.setdefault(str(extra["subtask"]), [0.0, 0.0, 0.0])
+                        st_sm[0] += float(int(ok))
+                        st_sm[1] += float(extra["morgan_fts"])
+                        st_sm[2] += 1.0
 
                     is_empty_pred = (
                         pred is None
@@ -1765,6 +1895,17 @@ def main() -> None:
                 print(
                     f"  -> [Py150 Details] block_edit_sim={acc:.4f} | line1_edit_sim={py_line1_sim_sum/n_py:.4f} | "
                     f"line1_em={py_line1_em_cnt}/{len(ds)}({py_line1_em_cnt/n_py:.4f}) | raw_fmt_ok={py_raw_ok_cnt/n_py:.4f}"
+                )
+            elif task == "smol_chem":
+                n_sm = max(len(ds), 1)
+                sub_parts = [
+                    f"{k}:em={v[0]/max(v[2],1):.3f}/fts={v[1]/max(v[2],1):.3f}"
+                    for k, v in sorted(sm_sub_stats.items())
+                ]
+                print(
+                    f"  -> [SMolChem Details] canonical_em={acc:.4f} | non_iso_em={sm_noniso_cnt/n_sm:.4f} | "
+                    f"morgan_fts={sm_fts_sum/n_sm:.4f} | valid={sm_valid_cnt/n_sm:.4f} | "
+                    f"tag_ok={sm_tag_cnt/n_sm:.4f} | " + " | ".join(sub_parts)
                 )
             elif task == "math":
                 print(f"  -> Official eval_math.py command: python evaluation/eval_math.py --gold-file {tf} --pred-file {resp_file}")

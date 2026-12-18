@@ -284,28 +284,54 @@ def parse_args() -> argparse.Namespace:
 
 
 class SplitOffloadAdamW8bit:
-    """100% exact 8-bit AdamW keeping 1/3 of states on GPU and streaming 2/3 from CPU at step() (~1s overhead)."""
+    """100% exact 8-bit AdamW keeping 25% of states on GPU and streaming the remaining 75% in 2 CPU shards (~1s overhead)."""
 
-    def __init__(self, gpu_params: list[torch.nn.Parameter], lr: float, weight_decay: float = 0.0, gpu_frac: float = 0.34):
+    def __init__(
+        self,
+        gpu_params: list[torch.nn.Parameter],
+        lr: float,
+        weight_decay: float = 0.0,
+        gpu_frac: float = 0.25,
+        offload_chunks: int = 2,
+    ):
         import bitsandbytes as bnb
 
         self.gpu_params = [p for p in gpu_params if p.requires_grad]
         total_numel = sum(p.numel() for p in self.gpu_params)
         keep_target = int(total_numel * gpu_frac)
         self.params_a: list[torch.nn.Parameter] = []
-        self.params_b: list[torch.nn.Parameter] = []
+        rem_params: list[torch.nn.Parameter] = []
         acc = 0
         for p in self.gpu_params:
             if acc < keep_target:
                 self.params_a.append(p)
                 acc += p.numel()
             else:
-                self.params_b.append(p)
-        if not self.params_a and self.params_b:
-            self.params_a.append(self.params_b.pop(0))
+                rem_params.append(p)
+        if not self.params_a and rem_params:
+            self.params_a.append(rem_params.pop(0))
         self.opt_a = bnb.optim.AdamW8bit(self.params_a, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.999), eps=1e-8)
-        self.opt_b = bnb.optim.AdamW8bit(self.params_b, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.999), eps=1e-8) if self.params_b else None
-        self._b_offloaded = False
+
+        n_chunks = max(1, int(offload_chunks))
+        rem_numel = sum(p.numel() for p in rem_params)
+        chunk_target = max(1, (rem_numel + n_chunks - 1) // n_chunks)
+        self.offload_groups: list[list[torch.nn.Parameter]] = []
+        cur_grp: list[torch.nn.Parameter] = []
+        cur_n = 0
+        for p in rem_params:
+            if cur_grp and cur_n >= chunk_target and len(self.offload_groups) < n_chunks - 1:
+                self.offload_groups.append(cur_grp)
+                cur_grp = []
+                cur_n = 0
+            cur_grp.append(p)
+            cur_n += p.numel()
+        if cur_grp:
+            self.offload_groups.append(cur_grp)
+        self.offload_opts = [
+            bnb.optim.AdamW8bit(grp, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.999), eps=1e-8)
+            for grp in self.offload_groups
+        ]
+        self._offloaded = [False] * len(self.offload_opts)
 
     def _move_state(self, opt: torch.optim.Optimizer, target_device: str | torch.device) -> None:
         is_cpu = str(target_device) == "cpu"
@@ -325,24 +351,25 @@ class SplitOffloadAdamW8bit:
         self.opt_a.step()
         for p in self.params_a:
             p.grad = None
-        if self.opt_b is not None and self.params_b:
+        if self.offload_opts:
             cur_lr = self.opt_a.param_groups[0]["lr"]
-            for g in self.opt_b.param_groups:
-                g["lr"] = cur_lr
-            dev = self.params_b[0].device
-            if self._b_offloaded:
-                self._move_state(self.opt_b, dev)
-            self.opt_b.step()
-            for p in self.params_b:
-                p.grad = None
-            self._move_state(self.opt_b, "cpu")
-            self._b_offloaded = True
+            for idx, (grp, opt_k) in enumerate(zip(self.offload_groups, self.offload_opts)):
+                for g in opt_k.param_groups:
+                    g["lr"] = cur_lr
+                dev = grp[0].device
+                if self._offloaded[idx]:
+                    self._move_state(opt_k, dev)
+                opt_k.step()
+                for p in grp:
+                    p.grad = None
+                self._move_state(opt_k, "cpu")
+                self._offloaded[idx] = True
             torch.cuda.empty_cache()
 
     def release(self) -> None:
         self.opt_a.state.clear()
-        if self.opt_b is not None:
-            self.opt_b.state.clear()
+        for opt_k in self.offload_opts:
+            opt_k.state.clear()
 
 
 def build_optimizer(

@@ -260,20 +260,30 @@ def estimate_diagonal_fisher(
     return base_snap, fisher_acc
 
 
-def compute_ewc_penalty(
+@torch.no_grad()
+def apply_ewc_gradients(
     model: nn.Module,
     base_snap: dict[str, torch.Tensor],
     fisher_norm: dict[str, torch.Tensor],
-) -> torch.Tensor:
-    pen = torch.zeros((), device=next(model.parameters()).device, dtype=torch.float32)
+    ewc_weight: float,
+) -> float:
+    """Exact in-place analytical EWC gradient accumulation (0 extra autograd VRAM)."""
+    total_pen = 0.0
     unwrapped = model.module if hasattr(model, "module") else model
     for name, p in unwrapped.named_parameters():
         if not p.requires_grad or name not in base_snap:
             continue
         b = base_snap[name].to(device=p.device, dtype=torch.float32, non_blocking=True)
         f = fisher_norm[name].to(device=p.device, dtype=torch.float32, non_blocking=True)
-        pen = pen + (f * (p.float() - b).pow(2)).sum()
-    return 0.5 * pen
+        diff = p.detach().float() - b
+        total_pen += float((f * diff.pow(2)).sum().item())
+        g = (ewc_weight * f * diff).to(dtype=p.dtype)
+        if p.grad is None:
+            p.grad = g
+        else:
+            p.grad.add_(g)
+        del b, f, diff, g
+    return 0.5 * ewc_weight * total_pen
 
 
 class CPUOffloadAdamW:
@@ -599,9 +609,7 @@ def main() -> None:
                 ewc_v = 0.0
                 if args.method == "ewc" and base_snap_ewc is not None and fisher_ewc is not None and args.ewc_weight > 0.0:
                     if is_sync:
-                        ewc_pen = compute_ewc_penalty(model, base_snap_ewc, fisher_ewc)
-                        ewc_v = float((args.ewc_weight * ewc_pen).detach().item())
-                        accelerator.backward(args.ewc_weight * ewc_pen)
+                        ewc_v = apply_ewc_gradients(model, base_snap_ewc, fisher_ewc, args.ewc_weight)
 
             acc_ce += ce_v
             acc_kl += kl_v

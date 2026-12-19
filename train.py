@@ -1,4 +1,5 @@
 import argparse
+import ctypes
 from datetime import datetime
 import gc
 import json
@@ -42,6 +43,14 @@ from losses import (
     extract_frozen_hidden_states,
     unwrap_backbone_and_head,
 )
+
+
+def _malloc_trim() -> None:
+    """Return freed glibc heap arenas to the OS (prevents cgroup OOM across multi-stage 8B+ runs)."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def parse_args() -> argparse.Namespace:
@@ -1037,6 +1046,8 @@ def main() -> None:
             k: v.detach().cpu().to(student_dtype).clone() for k, v in resume_model.state_dict().items()
         }
         del resume_model
+        gc.collect()
+        _malloc_trim()
         ref_model.load_state_dict(current_student_cpu_state, strict=True)
 
         if accelerator.is_main_process:
@@ -1317,6 +1328,9 @@ def main() -> None:
         student_model = load_causal_lm(init_model_path, dtype=student_dtype, attn_impl=args.attn_implementation)
         if stage_t > 0 and current_student_cpu_state is not None:
             student_model.load_state_dict(current_student_cpu_state, strict=True)
+            current_student_cpu_state = None
+            gc.collect()
+            _malloc_trim()
         student_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         student_model.enable_input_require_grads()
         student_model.train()
@@ -1346,7 +1360,7 @@ def main() -> None:
             batch_size=args.per_device_train_batch_size,
             sampler=sampler,
             collate_fn=collator,
-            num_workers=2,
+            num_workers=0,
             pin_memory=True,
         )
 
@@ -1359,10 +1373,17 @@ def main() -> None:
         )
         # Temporarily offload frozen ref/sft models to CPU during DeepSpeed/DDP init so
         # Stage1And2ZeroOptimizer's temporary flattened_buffer allocation has full GPU headroom.
-        ref_model.to("cpu")
-        sft_model.to("cpu")
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        # On single-GPU non-DeepSpeed runs without --offload_frozen_to_cpu, keep them on GPU to
+        # avoid a +2x model-size CPU RAM spike (critical under container cgroup memory caps).
+        if (
+            accelerator.state.deepspeed_plugin is not None
+            or accelerator.num_processes > 1
+            or args.offload_frozen_to_cpu
+        ):
+            ref_model.to("cpu")
+            sft_model.to("cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         split_offload_opt: SplitOffloadAdamW8bit | None = None
         if args.cpu_offload_optimizer:
@@ -1396,9 +1417,13 @@ def main() -> None:
                 and not use_sa_reg
             )
         )
-        if not keep_ref_on_cpu:
+        if keep_ref_on_cpu:
+            ref_model.to("cpu")
+        else:
             ref_model.to(device)
-        if not args.offload_frozen_to_cpu:
+        if args.offload_frozen_to_cpu:
+            sft_model.to("cpu")
+        else:
             sft_model.to(device)
         steps_per_epoch = math.ceil(len(train_loader) / args.gradient_accumulation_steps)
         full_stage_opt_steps = max(steps_per_epoch * eff_epochs, 1)
@@ -2056,6 +2081,7 @@ def main() -> None:
         loader_iter = pbar = window = batch = total_window_tokens = window_scale = sa_iter = None
         accelerator.free_memory()
         gc.collect()
+        _malloc_trim()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         if accelerator.is_main_process and torch.cuda.is_available():

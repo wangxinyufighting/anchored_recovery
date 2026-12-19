@@ -224,8 +224,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_length", type=int, default=4096)
     parser.add_argument("--logit_chunk_size", type=int, default=256, help="Token chunk size for exact full-vocab lm_head KL")
     parser.add_argument("--use_8bit_adam", action="store_true", help="Use bitsandbytes 8-bit AdamW (for plain DDP without DeepSpeed)")
-    parser.add_argument("--cpu_offload_optimizer", action="store_true", help="2-split 8-bit AdamW offloading 2/3 of states to CPU RAM for single-GPU 8B training")
-    parser.add_argument("--offload_frozen_to_cpu", action="store_true", help="Stream frozen ref/sft backbones from CPU per optimizer window (100% lossless, enables 8B TMSC on 1x48GB GPU)")
+    parser.add_argument("--cpu_offload_optimizer", action="store_true", help="3-split 8-bit AdamW offloading 70-75% of states to CPU RAM for single-GPU 8B training")
+    parser.add_argument("--offload_frozen_to_cpu", action="store_true", help="Stream frozen ref/sft backbones from CPU per super-window (100% lossless, enables 8B TMSC on 1x48GB GPU)")
+    parser.add_argument("--frozen_prefetch_windows", type=int, default=32, help="Number of optimizer windows to prefetch per CPU->GPU frozen-model transfer when --offload_frozen_to_cpu is set")
     parser.add_argument(
         "--torch_dtype",
         type=str,
@@ -338,7 +339,11 @@ class SplitOffloadAdamW8bit:
         for st in opt.state.values():
             for k, v in st.items():
                 if isinstance(v, torch.Tensor) and v.ndim > 0:
-                    st[k] = v.to(device=("cpu" if is_cpu else target_device), non_blocking=(not is_cpu))
+                    if is_cpu:
+                        t_cpu = v.to(device="cpu", non_blocking=False)
+                        st[k] = t_cpu.pin_memory() if torch.cuda.is_available() else t_cpu
+                    else:
+                        st[k] = v.to(device=target_device, non_blocking=True)
 
     def zero_grad(self) -> None:
         for gp in self.gpu_params:
@@ -1457,6 +1462,19 @@ def main() -> None:
         taid_m = 0.0
         taid_prev_loss: float | None = None
 
+        # Cache frozen lm_head weights once per stage when --offload_frozen_to_cpu is enabled
+        stage_sft_w_cpu: torch.Tensor | None = None
+        stage_sft_b_cpu: torch.Tensor | None = None
+        stage_ref_w_cpu: torch.Tensor | None = None
+        stage_ref_b_cpu: torch.Tensor | None = None
+        if args.offload_frozen_to_cpu:
+            _, sft_hd_s = unwrap_backbone_and_head(sft_model)
+            stage_sft_w_cpu = sft_hd_s.weight.detach().cpu().clone()
+            stage_sft_b_cpu = sft_hd_s.bias.detach().cpu().clone() if getattr(sft_hd_s, "bias", None) is not None else None
+            _, ref_hd_s = unwrap_backbone_and_head(ref_model)
+            stage_ref_w_cpu = ref_hd_s.weight.detach().cpu().clone()
+            stage_ref_b_cpu = ref_hd_s.bias.detach().cpu().clone() if getattr(ref_hd_s, "bias", None) is not None else None
+
         for epoch in range(eff_epochs):
             if global_step >= total_opt_steps:
                 break
@@ -1469,15 +1487,107 @@ def main() -> None:
                 disable=not accelerator.is_main_process,
             )
             loader_iter = iter(train_loader)
+            prefetch_q: list[
+                tuple[
+                    list[dict[str, torch.Tensor]],
+                    list[torch.Tensor] | None,
+                    list[torch.Tensor] | None,
+                    dict[str, torch.Tensor] | None,
+                    torch.Tensor | None,
+                ]
+            ] = []
+            loader_exhausted = False
             while global_step < total_opt_steps:
-                window: list[dict[str, torch.Tensor]] = []
-                for _ in range(grad_accum):
-                    try:
-                        window.append(next(loader_iter))
-                    except StopIteration:
+                eff_alpha_now = online_t if use_student_as_ref else cur_stage_alpha
+                if args.offload_frozen_to_cpu:
+                    if not prefetch_q:
+                        if loader_exhausted:
+                            break
+                        n_pref = max(1, min(int(args.frozen_prefetch_windows), total_opt_steps - global_step))
+                        raw_windows: list[list[dict[str, torch.Tensor]]] = []
+                        raw_sa_batches: list[dict[str, torch.Tensor] | None] = []
+                        for _ in range(n_pref):
+                            w_cur: list[dict[str, torch.Tensor]] = []
+                            for _ in range(grad_accum):
+                                try:
+                                    w_cur.append(next(loader_iter))
+                                except StopIteration:
+                                    loader_exhausted = True
+                                    break
+                            if not w_cur:
+                                break
+                            raw_windows.append(w_cur)
+                            raw_sa_batches.append(next(sa_iter) if sa_iter is not None else None)
+                            if loader_exhausted:
+                                break
+                        if not raw_windows:
+                            break
+                        need_sft_w = not (args.token_alpha_mode == "fixed" and eff_alpha_now <= 0.0)
+                        need_ref_w = (not use_student_as_ref) and not (args.token_alpha_mode == "fixed" and eff_alpha_now >= 1.0)
+                        all_sft_hs: list[list[torch.Tensor] | None] = [None] * len(raw_windows)
+                        all_ref_hs: list[list[torch.Tensor] | None] = [None] * len(raw_windows)
+                        all_sa_ref_h: list[torch.Tensor | None] = [None] * len(raw_windows)
+                        if need_sft_w:
+                            sft_model.to(device)
+                            for wi, w_cur in enumerate(raw_windows):
+                                hs_list: list[torch.Tensor] = []
+                                for wb in w_cur:
+                                    w_ids = wb["input_ids"].to(device, non_blocking=True)
+                                    w_mask = wb["attention_mask"].to(device, non_blocking=True)
+                                    w_vm = wb["labels"][:, 1:].to(device, non_blocking=True) != -100
+                                    vh, _, _ = extract_frozen_hidden_states(sft_model, w_ids, w_mask, w_vm)
+                                    hs_list.append(vh.detach().cpu())
+                                    del w_ids, w_mask, w_vm, vh
+                                all_sft_hs[wi] = hs_list
+                            sft_model.to("cpu")
+                            torch.cuda.empty_cache()
+                        if need_ref_w or (sa_iter is not None):
+                            ref_model.to(device)
+                            for wi, (w_cur, sb_cur) in enumerate(zip(raw_windows, raw_sa_batches)):
+                                if need_ref_w:
+                                    hs_list = []
+                                    for wb in w_cur:
+                                        w_ids = wb["input_ids"].to(device, non_blocking=True)
+                                        w_mask = wb["attention_mask"].to(device, non_blocking=True)
+                                        w_vm = wb["labels"][:, 1:].to(device, non_blocking=True) != -100
+                                        vh, _, _ = extract_frozen_hidden_states(ref_model, w_ids, w_mask, w_vm)
+                                        hs_list.append(vh.detach().cpu())
+                                        del w_ids, w_mask, w_vm, vh
+                                    all_ref_hs[wi] = hs_list
+                                if sb_cur is not None:
+                                    sa_ids0 = sb_cur["input_ids"].to(device, non_blocking=True)
+                                    sa_mask0 = sb_cur["attention_mask"].to(device, non_blocking=True)
+                                    sa_vm0 = sb_cur["labels"][:, 1:].to(device, non_blocking=True) != -100
+                                    vh_sa, _, _ = extract_frozen_hidden_states(ref_model, sa_ids0, sa_mask0, sa_vm0)
+                                    all_sa_ref_h[wi] = vh_sa.detach().cpu()
+                                    del sa_ids0, sa_mask0, sa_vm0, vh_sa
+                            ref_model.to("cpu")
+                            torch.cuda.empty_cache()
+                        for wi in range(len(raw_windows)):
+                            prefetch_q.append((raw_windows[wi], all_sft_hs[wi], all_ref_hs[wi], raw_sa_batches[wi], all_sa_ref_h[wi]))
+                        del raw_windows, raw_sa_batches, all_sft_hs, all_ref_hs, all_sa_ref_h
+                    window, pre_sft_hs, pre_ref_hs, pre_sa_batch, pre_sa_ref_h = prefetch_q.pop(0)
+                    ref_w_gpu = stage_ref_w_cpu.to(device) if (stage_ref_w_cpu is not None and (pre_ref_hs is not None or pre_sa_ref_h is not None)) else None
+                    ref_b_gpu = stage_ref_b_cpu.to(device) if (stage_ref_b_cpu is not None and ref_w_gpu is not None) else None
+                    sft_w_gpu = stage_sft_w_cpu.to(device) if (stage_sft_w_cpu is not None and pre_sft_hs is not None) else None
+                    sft_b_gpu = stage_sft_b_cpu.to(device) if (stage_sft_b_cpu is not None and sft_w_gpu is not None) else None
+                else:
+                    window = []
+                    for _ in range(grad_accum):
+                        try:
+                            window.append(next(loader_iter))
+                        except StopIteration:
+                            break
+                    if not window:
                         break
-                if not window:
-                    break
+                    pre_ref_hs = None
+                    pre_sft_hs = None
+                    pre_sa_batch = None
+                    pre_sa_ref_h = None
+                    ref_w_gpu = None
+                    ref_b_gpu = None
+                    sft_w_gpu = None
+                    sft_b_gpu = None
 
                 # Exact cross-rank, cross-microbatch token-level loss normalization
                 is_full_window = len(window) == grad_accum
@@ -1493,72 +1603,6 @@ def main() -> None:
 
                 step_loss_sum = 0.0
                 step_tokens = 0
-                eff_alpha_now = online_t if use_student_as_ref else cur_stage_alpha
-
-                # Lossless CPU-offloaded frozen extraction once per optimizer window (when student grads are freed!)
-                pre_ref_hs: list[torch.Tensor] | None = None
-                pre_sft_hs: list[torch.Tensor] | None = None
-                pre_sa_batch: dict[str, torch.Tensor] | None = None
-                pre_sa_ref_h: torch.Tensor | None = None
-                ref_w_gpu: torch.Tensor | None = None
-                ref_b_gpu: torch.Tensor | None = None
-                sft_w_gpu: torch.Tensor | None = None
-                sft_b_gpu: torch.Tensor | None = None
-                if args.offload_frozen_to_cpu:
-                    need_sft_w = not (args.token_alpha_mode == "fixed" and eff_alpha_now <= 0.0)
-                    need_ref_w = (not use_student_as_ref) and not (args.token_alpha_mode == "fixed" and eff_alpha_now >= 1.0)
-                    if sa_iter is not None:
-                        pre_sa_batch = next(sa_iter)
-                    if need_sft_w:
-                        pre_sft_hs = []
-                        sft_model.to(device)
-                        for wb in window:
-                            w_ids = wb["input_ids"].to(device, non_blocking=True)
-                            w_mask = wb["attention_mask"].to(device, non_blocking=True)
-                            w_vm = wb["labels"][:, 1:].to(device, non_blocking=True) != -100
-                            vh, sw, sb = extract_frozen_hidden_states(sft_model, w_ids, w_mask, w_vm)
-                            pre_sft_hs.append(vh.detach().cpu())
-                            del w_ids, w_mask, w_vm, vh
-                        _, sft_hd = unwrap_backbone_and_head(sft_model)
-                        sft_w_cpu = sft_hd.weight.detach().cpu().clone()
-                        sft_b_cpu = sft_hd.bias.detach().cpu().clone() if getattr(sft_hd, "bias", None) is not None else None
-                        sft_model.to("cpu")
-                        torch.cuda.empty_cache()
-                    else:
-                        sft_w_cpu, sft_b_cpu = None, None
-
-                    if need_ref_w or pre_sa_batch is not None:
-                        pre_ref_hs = [] if need_ref_w else None
-                        ref_model.to(device)
-                        if need_ref_w and pre_ref_hs is not None:
-                            for wb in window:
-                                w_ids = wb["input_ids"].to(device, non_blocking=True)
-                                w_mask = wb["attention_mask"].to(device, non_blocking=True)
-                                w_vm = wb["labels"][:, 1:].to(device, non_blocking=True) != -100
-                                vh, _, _ = extract_frozen_hidden_states(ref_model, w_ids, w_mask, w_vm)
-                                pre_ref_hs.append(vh.detach().cpu())
-                                del w_ids, w_mask, w_vm, vh
-                        if pre_sa_batch is not None:
-                            sa_ids0 = pre_sa_batch["input_ids"].to(device, non_blocking=True)
-                            sa_mask0 = pre_sa_batch["attention_mask"].to(device, non_blocking=True)
-                            sa_vm0 = pre_sa_batch["labels"][:, 1:].to(device, non_blocking=True) != -100
-                            vh_sa, _, _ = extract_frozen_hidden_states(ref_model, sa_ids0, sa_mask0, sa_vm0)
-                            pre_sa_ref_h = vh_sa.detach().cpu()
-                            del sa_ids0, sa_mask0, sa_vm0, vh_sa
-                        _, ref_hd = unwrap_backbone_and_head(ref_model)
-                        ref_w_cpu = ref_hd.weight.detach().cpu().clone()
-                        ref_b_cpu = ref_hd.bias.detach().cpu().clone() if getattr(ref_hd, "bias", None) is not None else None
-                        ref_model.to("cpu")
-                        torch.cuda.empty_cache()
-                    else:
-                        ref_w_cpu, ref_b_cpu = None, None
-
-                    if sft_w_cpu is not None:
-                        sft_w_gpu = sft_w_cpu.to(device)
-                        sft_b_gpu = sft_b_cpu.to(device) if sft_b_cpu is not None else None
-                    if ref_w_cpu is not None:
-                        ref_w_gpu = ref_w_cpu.to(device)
-                        ref_b_gpu = ref_b_cpu.to(device) if ref_b_cpu is not None else None
 
                 for wb_idx, batch in enumerate(window):
                     input_ids = batch["input_ids"].to(device, non_blocking=True)
